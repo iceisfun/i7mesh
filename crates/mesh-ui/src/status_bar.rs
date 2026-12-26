@@ -60,6 +60,12 @@ pub(crate) fn show_top(shell: &mut Shell, ui: &mut Ui) {
                     }
                 });
                 r.response.tag("status.unit", unit, "menu").help("Unit of lengths on screen; sizes do not change");
+                if let Some(text) = shell.update_badge() {
+                    let r = ui.button(RichText::new(&text).color(theme::of(ui.ctx()).accent));
+                    if r.tag("status.update", &text, "button").help("A new version of i7mesh").clicked() {
+                        shell.dispatch(&CommandCall::new("help.check_updates")).ok();
+                    }
+                }
                 ui.separator();
                 let name = shell.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned());
                 let dirty = shell.engine().is_dirty();

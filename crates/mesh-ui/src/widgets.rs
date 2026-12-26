@@ -27,7 +27,7 @@
 //!   `.reset.<command>`, with `:<value>` for fixed parameters; `.keys.<keys>` and `.remove.<keys>`;
 //!   while a key is asked for `.capture`, `.on.<press|tap|hold>`, `.replace` and `.keep`
 //! - `status.message`, `status.help`, `status.tool`, `status.selection`, `status.document`,
-//!   `status.mode.<mode>`, `status.snap.<kind>`
+//!   `status.mode.<mode>`, `status.snap.<kind>`; `status.update` while there is an update
 
 use egui::{Context, Id, LayerId, Pos2, Rect, Response};
 use mesh_control::{ControlError, RectDto, WidgetDto};

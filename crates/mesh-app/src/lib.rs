@@ -19,4 +19,4 @@ pub use gpu::{Adapter, GpuError, headless_state, window_setup};
 pub use headless::Headless;
 pub use server::{ClientId, Incoming, serve};
 pub use settings::{Settings, WindowPlace};
-pub use window::{WindowApp, run_window};
+pub use window::{End, WindowApp, run_window};

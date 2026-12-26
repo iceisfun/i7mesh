@@ -112,7 +112,7 @@ impl Driver {
             Method::Hello(_) => Step::Answer(json_of(HelloDto {
                 protocol: PROTOCOL_VERSION,
                 app: "i7mesh".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: mesh_control::version().into(),
                 mode: self.mode.clone(),
                 adapter: self.adapter.clone(),
             })),

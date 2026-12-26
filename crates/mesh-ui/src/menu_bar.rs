@@ -122,7 +122,7 @@ fn list(shell: &mut Shell, ui: &mut Ui, menu: &'static Menu, prefix: &str, extra
             }
             Entry::RecentFiles => recent_files(shell, ui, prefix),
             Entry::SavedSets => saved_sets(shell, ui, prefix),
-            Entry::Run(_) | Entry::With { .. } => {
+            Entry::Run(_) | Entry::Named(..) | Entry::With { .. } => {
                 if let Some(item) = e.item(shell, extra) {
                     show_item(shell, ui, &item, prefix, extra);
                 }

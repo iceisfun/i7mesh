@@ -1,6 +1,6 @@
 # Status
 
-State of 26 December 2026, version 0.1.0. The first goals are the shell, selection and direct modeling.
+State of 26 December 2026, version 0.1. The first goals are the shell, selection and direct modeling.
 How things work is in
 [ARCHITECTURE.md](ARCHITECTURE.md), with the table of all commands.
 
@@ -8,7 +8,7 @@ How things work is in
 
 The foundation stands: a desktop program with four panes, menus, shelf, outliner and channel box, in which
 polygon parts can be made, edited, measured, saved, reopened and exported as OBJ or STL. Every action is a
-command, and an MCP server drives the same interface without a window. 183 of 198 commands work. The other 15
+command, and an MCP server drives the same interface without a window. 189 of 204 commands work. The other 15
 are visible, disabled and say why.
 
 Union, difference and intersection work on closed meshes, so round holes in a plate are one command. The project
@@ -27,12 +27,15 @@ From an empty target directory, on Linux with the software renderer:
 | | |
 |---|---|
 | `cargo build` | no warnings |
-| `cargo test --workspace` | 580 passed, 0 failed, 2 ignored |
+| `cargo test --workspace` | 606 passed, 0 failed, 3 ignored |
 | `cargo clippy --workspace --all-targets` | no warnings |
 | `cargo fmt --all --check` | clean |
 | `scripts/package-windows.sh` | builds; under Wine the program drilled a box and ran a newly bound key |
+| `cargo test --workspace` built for Windows (gnu), under Wine | passed |
+| `scripts/package.py` on Linux | builds; the package replaced programs that were running |
 
-The two ignored ones are a speed measurement to run by hand and a code sample in a comment. 196 of the tests
+The ignored ones are a speed measurement to run by hand, a code sample in a comment, and the test of finished
+packages, which the release workflow runs. 213 of the tests
 drive the whole program with pointer, keys and commands (`crates/mesh-app/tests`).
 
 A smoke session over MCP built the bracket above by hand: box, picked and extruded faces, a dragged handle, two
@@ -40,10 +43,12 @@ through holes, a rounded edge from the option box, linked screws in a group; the
 without findings, saved, exported and identical after reopening. A second one bound a key to Difference in the
 Hotkey Editor, drilled four holes into a plate with it, picked a rim, beveled it, restarted the program with its
 settings and used the key again. The real window was run on a private virtual display with mouse and key events:
-recording a key combination, double clicks at normal speed, closing.
+recording a key combination, double clicks at normal speed, closing. There, and under Wine, a program stamped 0.1.40
+found 0.1.41 on a server on the same computer, installed it, asked about unsaved work and came back as 0.1.41 with the
+same file.
 
 Not checked: a physical graphics card and monitor in daily use, high-DPI and several monitors, Wayland, macOS,
-a real Windows, and exported files in a slicer.
+a real Windows (also how it and virus scanners treat an update), the release workflow on GitHub, and exported files in a slicer.
 
 ## Works
 
@@ -51,10 +56,11 @@ a real Windows, and exported files in a slicer.
 |---|---|
 | Workspace | One, two or four panes with draggable dividers; tap Space to maximize and restore; menus and shading per pane; settings and layout survive a restart |
 | Cameras | Orbit, pan, zoom at the pointer, frame, camera history, locked orthographic views |
-| Grid | Fixed extent, major and minor lines, axes, labels, options; snapping follows it or has its own step |
+| Grid | Fixed extent, major and minor lines, axes, labels, options; grid lines and origin axis lines switch separately in each pane; snapping follows it or has its own step |
 | Commands | Menus with option squares and tear-off grips, option boxes with live preview (they open for every command, and say why it cannot run now), shelves with pinned settings, hotbox, marking menus, context lists, toolbox |
 | Keys | Hotkey Editor for every command: search, find by pressing, several keys each, press, tap or hold, conflict check, reset, files to pass on |
 | Preferences | Interface size, three themes, colors, grid, mouse and wheel, handles, snapping, selection, units, start, export; they apply at once |
+| Help | Updates from the releases on GitHub with a check at the start that can be turned off, version, keys, documentation, reporting an issue |
 | Recovery | Copies of unsaved work every few minutes, offered after a crash |
 | Selection | Object, vertex, edge, face; click, marquee, loop, ring, rows of faces and vertices, the part between two of them, shell, path, border, rim of a hole, perimeter, similar, grow, shrink (also along a loop), convert; saved sets; its own back and forward history |
 | Transforms | Move, rotate and scale handles; snapping to grid, edge, vertex and steps; pivot editing; channel box with units, sums, relative values and scrubbing |

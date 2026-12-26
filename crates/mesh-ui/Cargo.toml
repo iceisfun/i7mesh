@@ -16,6 +16,7 @@ mesh-scene.workspace = true
 mesh-store.workspace = true
 mesh-view.workspace = true
 mesh-control.workspace = true
+mesh-update.workspace = true
 egui.workspace = true
 egui_tiles.workspace = true
 egui-wgpu.workspace = true

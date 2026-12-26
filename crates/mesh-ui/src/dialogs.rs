@@ -24,6 +24,8 @@ pub(crate) enum Dialog {
     Notice {
         text: String,
     },
+    /// The state of the updater.
+    Updates,
     About,
 }
 
@@ -52,6 +54,7 @@ impl Dialog {
             Dialog::File(_) => "dialog.file",
             Dialog::Recover => "dialog.recover",
             Dialog::Notice { .. } => "dialog.notice",
+            Dialog::Updates => "dialog.updates",
             Dialog::About => "dialog.about",
         }
     }
@@ -68,6 +71,7 @@ pub(crate) fn show(shell: &mut Shell, ctx: &Context) {
             Dialog::File(f) => file(shell, ui, f),
             Dialog::Recover => recover(shell, ui),
             Dialog::Notice { text } => notice(ui, text),
+            Dialog::Updates => crate::updates::window(shell, ui),
             Dialog::About => about(ui),
         }
     });
@@ -81,7 +85,7 @@ pub(crate) fn show(shell: &mut Shell, ctx: &Context) {
     }
 }
 
-fn button(ui: &mut Ui, id: &str, text: &str, reason: Option<&str>) -> bool {
+pub(crate) fn button(ui: &mut Ui, id: &str, text: &str, reason: Option<&str>) -> bool {
     let r = ui.add_enabled(reason.is_none(), Button::new(text)).tag_with(id, text, "button", reason, Value::Null);
     r.on_disabled_hover_text(reason.unwrap_or_default()).clicked()
 }
@@ -267,7 +271,12 @@ fn notice(ui: &mut Ui, text: &str) -> bool {
 
 fn about(ui: &mut Ui) -> bool {
     ui.heading("i7mesh");
-    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+    let version = format!("Version {}", mesh_control::version());
+    ui.label(&version).tag("dialog.about.version", &version, "label");
+    if mesh_control::BUILD.is_none() {
+        ui.weak("A development build, not a release.");
+    }
     ui.label("A polygon modeler.");
+    ui.weak("The licenses of the libraries in it are in THIRD-PARTY.txt beside the program.");
     !button(ui, "dialog.about.close", "Close", None)
 }

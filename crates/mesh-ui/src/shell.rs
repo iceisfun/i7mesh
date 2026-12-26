@@ -12,6 +12,7 @@ use crate::recovery::Recovery;
 use crate::scrub::Scrub;
 use crate::settings_commands::SETTINGS_COMMANDS;
 use crate::shortcuts::Shortcuts;
+use crate::updates::UPDATE_COMMANDS;
 use crate::viewport::{Gesture, HoverKey, PaneRenderer};
 use crate::widgets::FieldEdit;
 use crate::{Keymap, Layout, PaneId, Shelves, Tool, Workspace, prefs, widgets};
@@ -30,6 +31,10 @@ use std::path::{Path, PathBuf};
 pub enum AppRequest {
     /// Unsaved changes have been dealt with.
     Quit,
+    /// The same, and then start again: another version is in the place of this program.
+    Restart,
+    /// Show a page in the browser.
+    OpenUrl(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,15 +78,28 @@ struct SavedWorkspace {
     #[serde(default)]
     panels: Panels,
     /// Pane and how it draws.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_display")]
     display: Vec<(PaneId, DisplaySettings)>,
     /// Torn-off menus and their places.
     #[serde(default)]
     palettes: Vec<(String, Option<[f32; 2]>)>,
 }
 
+/// Before the axis lines had a switch of their own, that of the grid hid them as well. A pane saved
+/// then looks as it did.
+fn read_display<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(PaneId, DisplaySettings)>, D::Error> {
+    let saved = Vec::<(PaneId, Map<String, Value>)>::deserialize(d)?;
+    let read = |(id, mut of): (PaneId, Map<String, Value>)| {
+        if let Some(grid) = of.get("show_grid").cloned() {
+            of.entry("show_axis_lines").or_insert(grid);
+        }
+        serde_json::from_value(Value::Object(of)).map(|d| (id, d)).map_err(serde::de::Error::custom)
+    };
+    saved.into_iter().map(read).collect()
+}
+
 fn shell_commands() -> impl Iterator<Item = &'static crate::commands::ShellCommand> {
-    SHELL_COMMANDS.iter().chain(SETTINGS_COMMANDS)
+    SHELL_COMMANDS.iter().chain(SETTINGS_COMMANDS).chain(UPDATE_COMMANDS)
 }
 
 /// The whole interface and the document behind it.
@@ -133,6 +151,8 @@ pub struct Shell {
     /// Which mesh a command would change, for the panes.
     pub(crate) order: crate::order::Order,
     pub(crate) recovery: Recovery,
+    /// `None` never uses the network.
+    pub(crate) updater: Option<mesh_update::Updater>,
     /// The commands used last, newest first.
     pub(crate) used: VecDeque<CommandCall>,
     /// Commands dispatched so far.
@@ -203,6 +223,7 @@ impl Default for Shell {
             button_edit: None,
             order: crate::order::Order::default(),
             recovery: Recovery::default(),
+            updater: None,
             used: VecDeque::new(),
             ran: 0,
             field_edit: None,
@@ -284,6 +305,9 @@ impl Shell {
         }
         if let Some(why) = (spec.support)().reason().or(self.value_support(&call.command, &call.params).reason()) {
             return Err(CommandError::Unavailable(why.to_owned()));
+        }
+        if let Some(why) = self.update_reason(spec.id) {
+            return Err(CommandError::Unavailable(why));
         }
         let cmd = shell_commands().find(|c| c.spec.id == spec.id).ok_or_else(|| CommandError::Unknown(call.command.clone()))?;
         if let Some(why) = spec.needs.missing(self.engine.selection(), self.engine.document()) {
@@ -377,10 +401,11 @@ impl Shell {
             return self.engine.availability(command);
         }
         let of = Availability::of(spec, self.engine.document(), self.engine.selection());
-        match self.value_support(command, params).reason() {
-            Some(why) if of.enabled => Availability::disabled(why),
-            _ => of,
+        if !of.enabled {
+            return of;
         }
+        let why = self.value_support(command, params).reason().map(str::to_owned).or_else(|| self.update_reason(command));
+        why.map_or(of, Availability::disabled)
     }
 
     pub(crate) fn request(&mut self, r: AppRequest) {
@@ -557,6 +582,7 @@ impl Shell {
         widgets::begin(&ctx);
         self.begin_order();
         self.menu_was_open = egui::Popup::is_any_open(&ctx) || self.context.is_some();
+        self.poll_updates(&ctx);
         crate::input::handle(self, &ctx);
 
         crate::menu_bar::show(self, ui);

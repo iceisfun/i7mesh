@@ -27,8 +27,11 @@ pub struct DisplaySettings {
     pub xray: bool,
     pub backface_cull: bool,
     pub smooth_preview: SmoothPreview,
-    /// This pane's switch; drawn only when the shared grid switch is on as well.
+    /// The grid lines of this pane; drawn only when the shared grid switch is on as well.
     pub show_grid: bool,
+    /// The coloured lines through the origin and their names; also needs the shared grid switch and
+    /// [`GridSettings::show_axes`]. Without them an ordinary grid line runs there.
+    pub show_axis_lines: bool,
     pub show_statistics: bool,
     /// The small three-axis mark at the world origin.
     pub show_origin: bool,
@@ -45,6 +48,7 @@ impl Default for DisplaySettings {
             backface_cull: false,
             smooth_preview: SmoothPreview::Off,
             show_grid: true,
+            show_axis_lines: true,
             show_statistics: false,
             show_origin: true,
             show_view_axes: true,

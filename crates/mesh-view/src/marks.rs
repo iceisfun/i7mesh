@@ -26,18 +26,20 @@ fn axis_name(d: DVec3) -> &'static str {
 }
 
 pub(crate) fn grid(input: &FrameInput<'_>, out: &mut Vec<LineInstance>) {
-    grid_lines(input, out);
-    if input.grid.show_axes {
+    let lines = input.display.show_grid;
+    let axes = input.display.show_axis_lines && input.grid.show_axes;
+    grid_lines(input, lines, axes, out);
+    if axes {
         axis_names(input, out);
     }
-    if input.grid.show_labels {
+    if input.grid.show_labels && (lines || axes) {
         labels(input, out);
     }
 }
 
 /// Lines of the fixed-extent grid in the plane of the view, relative to the eye. Positions come from
 /// integer cell indices, so they do not drift.
-fn grid_lines(input: &FrameInput<'_>, out: &mut Vec<LineInstance>) {
+fn grid_lines(input: &FrameInput<'_>, lines: bool, axes: bool, out: &mut Vec<LineInstance>) {
     let g = input.grid;
     let p = input.palette;
     let eye = input.view.camera.eye();
@@ -67,9 +69,9 @@ fn grid_lines(input: &FrameInput<'_>, out: &mut Vec<LineInstance>) {
     // Minor first, so the major lines and the axes cover them.
     for major in [false, true] {
         let mut i = -(n / stride) * stride;
-        while i <= n && out_len_ok(n, stride) {
+        while lines && i <= n && out_len_ok(n, stride) {
             let is_major = i % sub == 0;
-            if is_major == major && !(i == 0 && g.show_axes) {
+            if is_major == major && !(i == 0 && axes) {
                 let (color, width) = if major { (p.grid_major, 1.0) } else { (minor, 1.0) };
                 line(u, v, i as f64 * step, color, width);
                 line(v, u, i as f64 * step, color, width);
@@ -77,7 +79,7 @@ fn grid_lines(input: &FrameInput<'_>, out: &mut Vec<LineInstance>) {
             i += stride;
         }
     }
-    if g.show_axes {
+    if axes {
         line(u, v, 0.0, axis_color(p, u), 2.0);
         line(v, u, 0.0, axis_color(p, v), 2.0);
     }

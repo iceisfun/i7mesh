@@ -26,6 +26,7 @@ pub struct Headless {
     time: f64,
     last: FullOutput,
     done: bool,
+    asked: Vec<AppRequest>,
 }
 
 impl Headless {
@@ -43,6 +44,7 @@ impl Headless {
             time: 0.0,
             last: FullOutput::default(),
             done: false,
+            asked: Vec::new(),
         };
         h.settle();
         Ok(h)
@@ -53,6 +55,11 @@ impl Headless {
     }
     pub fn shell_mut(&mut self) -> &mut Shell {
         &mut self.shell
+    }
+
+    /// What the interface has asked of its host so far. Without a desktop there is no browser to open.
+    pub fn asked(&self) -> &[AppRequest] {
+        &self.asked
     }
 
     /// Runs one frame. True when the interface wants another one right away.
@@ -83,7 +90,9 @@ impl Headless {
             renderer.free_texture(&id);
         }
         drop(renderer);
-        self.done |= self.shell.take_requests().contains(&AppRequest::Quit);
+        let requests = self.shell.take_requests();
+        self.done |= requests.iter().any(|r| matches!(r, AppRequest::Quit | AppRequest::Restart));
+        self.asked.extend(requests);
         let again = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay == Duration::ZERO);
         self.last = out;
         again

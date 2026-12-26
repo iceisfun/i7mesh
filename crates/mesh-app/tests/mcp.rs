@@ -215,17 +215,18 @@ fn a_launch_that_fails_leaves_the_running_copy_alone() {
     let mut m = Mcp::small();
     // With nothing running, the default still starts afterwards.
     let e = m.fails("launch", json!({"file": missing}));
-    assert!(e.contains("missing.i7mesh") && e.contains("No such file") && !e.contains("goes on"), "{e}");
+    assert!(e.contains("missing.i7mesh") && e.contains("os error 2") && !e.contains("goes on"), "{e}");
     assert_eq!(m.ok("get_scene", json!({}))["nodes"], json!([]));
 
+    let no_answer = if cfg!(unix) { "no i7mesh answers" } else { "needs a Unix system" };
     m.ok("run_command", json!({"command": "create.box"}));
     for (tool, arguments, why) in [
-        ("launch", json!({"file": missing, "discard": true}), "No such file"),
+        ("launch", json!({"file": missing, "discard": true}), "os error 2"),
         ("launch", json!({"width": 0, "height": 0, "discard": true}), "--size takes WxH from 64 to 16384, not '0x0'"),
         ("launch", json!({"scale": 99, "discard": true}), "bad --scale '99'"),
         ("launch", json!({"scale": "abc", "discard": true}), "scale must be a number"),
         ("launch", json!({"adapter": "bogus", "discard": true}), "adapter must be one of"),
-        ("attach", json!({"socket": dir.path().join("nope"), "discard": true}), "no i7mesh answers"),
+        ("attach", json!({"socket": dir.path().join("nope"), "discard": true}), no_answer),
     ] {
         let e = m.fails(tool, arguments);
         assert!(e.contains(why), "{e}");
@@ -252,7 +253,7 @@ fn what_an_agent_chose_ends_with_it() {
     m.ok("run_command", json!({"command": "file.quit", "params": {"discard": true}}));
     assert!(m.fails("get_scene", json!({})).contains("gone"));
     let e = m.fails("get_scene", json!({}));
-    assert!(e.contains("No such file") && e.contains("default settings"), "{e}");
+    assert!(e.contains("os error 2") && e.contains("default settings"), "{e}");
     assert_eq!(m.ok("get_scene", json!({}))["nodes"], json!([]));
 }
 

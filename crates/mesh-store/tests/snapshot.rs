@@ -97,7 +97,8 @@ fn an_edit_rewrites_only_what_it_touches() {
 #[test]
 fn everything_in_a_document_comes_back() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("Zażółć 'x' %41?.i7mesh");
+    // Windows allows no question mark in a name.
+    let path = dir.path().join(if cfg!(windows) { "Zażółć 'x' %41.i7mesh" } else { "Zażółć 'x' %41?.i7mesh" });
     let r = rich();
     let first = save(&r.doc, &path).unwrap();
     assert_eq!(first.warnings, Vec::<String>::new());

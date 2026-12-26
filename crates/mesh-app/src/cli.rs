@@ -30,6 +30,8 @@ pub struct Args {
     pub adapter: Adapter,
     pub profile: Option<PathBuf>,
     pub file: Option<PathBuf>,
+    /// Everything but the file, to start the program again in the same way.
+    pub options: Vec<String>,
     pub commands: bool,
     pub help: bool,
     pub version: bool,
@@ -47,6 +49,7 @@ impl Args {
             adapter: Adapter::Auto,
             profile: None,
             file: None,
+            options: Vec::new(),
             commands: false,
             help: false,
             version: false,
@@ -54,7 +57,14 @@ impl Args {
         let mut profile = None;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
-            let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+            if arg.starts_with('-') {
+                a.options.push(arg.clone());
+            }
+            let mut value = || {
+                let v = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                a.options.push(v.clone());
+                Ok::<_, String>(v)
+            };
             match arg.as_str() {
                 "--headless" => a.headless = true,
                 "--help" | "-h" => a.help = true,
@@ -117,6 +127,7 @@ mod tests {
         let a = parse("--headless --size 800x600 --scale 2 x.i7mesh").unwrap();
         assert_eq!((a.control, a.size, a.scale, a.profile), (Some(ControlAddress::Stdio), Some([800.0, 600.0]), 2.0, None));
         assert_eq!(a.file, Some("x.i7mesh".into()));
+        assert_eq!(a.options, ["--headless", "--size", "800x600", "--scale", "2"]);
         for bad in [
             "--size 5",
             "--size 1x99999999",

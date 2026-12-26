@@ -1,5 +1,8 @@
 //! The windowed application behind an offscreen renderer: the same `eframe::App`, without a desktop.
 
+#[path = "../../mesh-update/tests/common/mod.rs"]
+mod release;
+
 use eframe::App as _;
 use egui_kittest::Harness;
 use mesh_app::{ControlAddress, WindowApp, serve};
@@ -17,13 +20,16 @@ struct Window {
 
 impl Window {
     fn new() -> Self {
+        Self::with(Shell::default())
+    }
+    fn with(shell: Shell) -> Self {
         let (tx, rx) = channel();
         let harness = Harness::builder()
             .with_size([1200.0, 800.0])
             // About real time, so that a press and its release stay a click.
             .with_step_dt(0.002)
             .wgpu()
-            .build_eframe(move |cc| WindowApp::new(cc, Shell::default(), Some(rx)).expect("a wgpu renderer"));
+            .build_eframe(move |cc| WindowApp::new(cc, shell, Some(rx)).expect("a wgpu renderer"));
         Window { harness, tx, closed: false }
     }
 
@@ -81,6 +87,37 @@ fn quitting_is_answered_before_the_window_closes() {
         w.step();
         assert!(w.closed, "{method}");
     }
+}
+
+#[test]
+fn a_restart_closes_the_window_and_a_page_opens_outside_of_it() {
+    use mesh_update::{Platform, State};
+    let p = Platform::LINUX;
+    let (server, installed) = (release::Server::new(), release::Installed::new(p));
+    server.release(p, "0.1.6", &release::pack(p, &release::good(p, "0.1.6")));
+    let mut updater = installed.updater(server.source());
+    updater.check(false);
+    release::wait(&mut updater);
+    updater.install().unwrap();
+    assert_eq!(release::wait(&mut updater), State::Installed);
+    let mut shell = Shell::default();
+    shell.enable_updates(updater);
+    let mut w = Window::with(shell);
+    w.call("command.run", json!({"command": "help.documentation"})).unwrap();
+    // The command went out in one of the frames of the answer.
+    let said = w.call("ui.state", json!({})).unwrap()["status"]["message"].clone();
+    assert!(said.as_str().unwrap().contains("github.com/iceisfun/i7mesh"), "{said}");
+    w.call("command.run", json!({"command": "create.box"})).unwrap();
+    w.call("command.run", json!({"command": "help.restart"})).unwrap();
+    for _ in 0..5 {
+        w.step();
+    }
+    assert!(!w.closed, "not over unsaved work");
+    w.call("ui.pointer", json!({"action": "click", "at": {"widget": "dialog.unsaved.cancel"}})).unwrap();
+    assert!(!w.closed);
+    w.call("command.run", json!({"command": "help.restart", "params": {"discard": true}})).unwrap();
+    w.step();
+    assert!(w.closed);
 }
 
 #[test]

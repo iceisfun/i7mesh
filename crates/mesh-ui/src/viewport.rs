@@ -152,7 +152,11 @@ impl Shell {
             return Err(format!("The image would be larger than {max} pixels; choose a smaller size factor"));
         }
         let target = ViewTarget::new(&gpu.device, [pixels.x as u32, pixels.y as u32]);
-        let display = DisplaySettings { show_grid: grid && pane.display.show_grid, ..pane.display };
+        let display = DisplaySettings {
+            show_grid: grid && pane.display.show_grid,
+            show_axis_lines: grid && pane.display.show_axis_lines,
+            ..pane.display
+        };
         let input = FrameInput {
             document: &self.engine().committed().doc,
             selection: &mesh_scene::Selection::default(),

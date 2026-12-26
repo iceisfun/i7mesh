@@ -21,6 +21,8 @@ def texts(crate: Path) -> list[Path]:
 
 
 def main() -> None:
+    # Names of people are not in the code page of every Windows.
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", sys.argv[1]]
     meta = json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
     packages = {p["id"]: p for p in meta["packages"]}

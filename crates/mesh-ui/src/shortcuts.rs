@@ -93,7 +93,7 @@ fn menu_of(command: &str) -> Option<&'static str> {
     fn visit(m: &'static Menu, command: &str) -> Option<&'static str> {
         m.entries.iter().find_map(|e| match e {
             Entry::Sub(s) => visit(s, command),
-            Entry::Run(c) if *c == command => Some(m.label),
+            Entry::Run(c) | Entry::Named(c, _) if *c == command => Some(m.label),
             _ => None,
         })
     }
@@ -138,6 +138,7 @@ fn lines(shell: &Shell, classic: &Keymap) -> Vec<Line> {
                     continue;
                 }
                 Entry::Run(c) => (*c, Map::new(), ""),
+                Entry::Named(c, label) => (*c, Map::new(), *label),
                 Entry::With { command, label, .. } => {
                     let Some(item) = e.item(shell, &Map::new()) else { continue };
                     (*command, item.call.params, *label)

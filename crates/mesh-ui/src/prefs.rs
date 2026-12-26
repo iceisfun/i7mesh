@@ -89,6 +89,8 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
         .range(0.0, 240.0)
         .help("Minutes between copies of unsaved work, kept for after a crash; 0 makes none. Your own file is never touched"),
     ParamSpec::bool("open_last", "Open the last file at the start", false).help("Unless a file is named"),
+    ParamSpec::bool("check_updates", "Check for updates at the start", true)
+        .help("Asks GitHub for the number of the newest release. It is only installed when you say so"),
     ParamSpec::integer("recent_limit", "Recent files listed", 12).range(1.0, 50.0),
 ];
 
@@ -222,6 +224,7 @@ pub(crate) struct Prefs {
     /// 0 is never.
     pub autosave_minutes: f64,
     pub open_last: bool,
+    pub check_updates: bool,
     pub recent_limit: u32,
 }
 
@@ -266,6 +269,7 @@ impl Default for Prefs {
             new_scene_unit: LengthUnit::Mm,
             autosave_minutes: 5.0,
             open_last: false,
+            check_updates: true,
             recent_limit: 12,
         }
     }
@@ -341,6 +345,7 @@ impl Prefs {
             new_scene_unit: LengthUnit::from_symbol(p.text("new_scene_unit")).unwrap_or_default(),
             autosave_minutes: p.num("autosave_minutes"),
             open_last: p.flag("open_last"),
+            check_updates: p.flag("check_updates"),
             recent_limit: p.count("recent_limit"),
         })
     }
@@ -382,6 +387,7 @@ impl Prefs {
             "new_scene_unit": self.new_scene_unit.symbol(),
             "autosave_minutes": self.autosave_minutes,
             "open_last": self.open_last,
+            "check_updates": self.check_updates,
             "recent_limit": self.recent_limit,
         });
         Params(if let Value::Object(m) = v { m } else { Map::new() })

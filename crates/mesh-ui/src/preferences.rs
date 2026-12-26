@@ -56,6 +56,8 @@ fn items(page: &str) -> &'static [Item] {
             Pref("hotbox_delay"),
             Pref("marking_delay"),
             Pref("scrub_speed"),
+            Head("Updates"),
+            Pref("check_updates"),
             Head("More"),
             Run("window.shortcuts", "Hotkey Editor..."),
             Run("shelf.reset", "Reset Shelves"),

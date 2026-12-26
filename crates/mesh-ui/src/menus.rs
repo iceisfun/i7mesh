@@ -17,6 +17,8 @@ pub(crate) struct Menu {
 pub(crate) enum Entry {
     /// Runs with the saved options; shows an option square when the command has options.
     Run(&'static str),
+    /// The same under another name.
+    Named(&'static str, &'static str),
     /// Runs with one fixed parameter.
     With {
         command: &'static str,
@@ -32,7 +34,7 @@ pub(crate) enum Entry {
     Line,
 }
 
-use Entry::{Line, RecentFiles, Run, SavedSets, Sub};
+use Entry::{Line, Named, RecentFiles, Run, SavedSets, Sub};
 
 /// An entry as it can be shown and run right now.
 #[derive(Clone, Debug)]
@@ -58,7 +60,7 @@ impl Entry {
     /// `extra` is added to the parameters. `None` for lines and submenus.
     pub fn item(&self, shell: &Shell, extra: &Map<String, Value>) -> Option<Item> {
         let (command, fixed) = match self {
-            Run(command) => (*command, None),
+            Run(command) | Named(command, _) => (*command, None),
             Entry::With { command, label, param, value } => (*command, Some((label, param, value))),
             Sub(_) | RecentFiles | SavedSets | Line => return None,
         };
@@ -66,6 +68,9 @@ impl Entry {
         let mut call = CommandCall { params: extra.clone(), ..CommandCall::new(command) };
         let mut shown = Map::new();
         let (mut key, mut label) = (command.to_owned(), spec.label.to_owned());
+        if let Named(_, text) = self {
+            label = (*text).to_owned();
+        }
         if let Some((text, param, value)) = fixed {
             let kind = spec.params.iter().find(|p| p.name == *param).map(|p| p.kind);
             let v = if kind == Some(ParamKind::Bool) { json!(*value == "true") } else { json!(value) };
@@ -418,7 +423,18 @@ static WINDOW: Menu = Menu {
     ],
 };
 
-static HELP: Menu = Menu { id: "help", label: "Help", entries: &[Run("window.shortcuts"), Line, Run("window.about")] };
+static HELP: Menu = Menu {
+    id: "help",
+    label: "Help",
+    entries: &[
+        Run("help.documentation"),
+        Named("window.shortcuts", "Keyboard Shortcuts"),
+        Run("help.report_issue"),
+        Line,
+        Run("help.check_updates"),
+        Run("window.about"),
+    ],
+};
 
 /// The labeled list of a short right click in a pane.
 pub(crate) static CONTEXT_OBJECT: Menu = Menu {
@@ -531,8 +547,9 @@ pub(crate) static PANE_MENUS: &[&Menu] = &[
         id: "show",
         label: "Show",
         entries: &[
-            with("view.toggle", "Grid", "what", "grid"),
-            with("view.toggle", "Origin", "what", "origin"),
+            with("view.toggle", "Grid Lines", "what", "grid"),
+            with("view.toggle", "Origin Axis Lines", "what", "axis_lines"),
+            with("view.toggle", "Origin Mark", "what", "origin"),
             with("view.toggle", "View Axes", "what", "view_axes"),
             with("view.toggle", "Statistics", "what", "statistics"),
         ],
@@ -582,6 +599,10 @@ mod tests {
         "preferences.",
         "options.",
         "file.discard_recovered",
+        // In the window of help.check_updates.
+        "help.install_update",
+        "help.cancel_update",
+        "help.restart",
     ];
 
     #[test]
@@ -589,7 +610,7 @@ mod tests {
         fn visit(m: &'static Menu, seen: &mut Vec<&'static str>) {
             for e in m.entries {
                 match e {
-                    Run(c) | Entry::With { command: c, .. } => seen.push(c),
+                    Run(c) | Named(c, _) | Entry::With { command: c, .. } => seen.push(c),
                     Sub(s) => visit(s, seen),
                     RecentFiles | SavedSets | Line => {}
                 }
@@ -610,7 +631,7 @@ mod tests {
             seen.push(m.id);
             for e in m.entries {
                 match e {
-                    Run(c) => assert!(shell.registry().get(c).is_some(), "{c}"),
+                    Run(c) | Named(c, _) => assert!(shell.registry().get(c).is_some(), "{c}"),
                     Entry::With { command, param, value, .. } => {
                         let spec = shell.registry().get(command).unwrap_or_else(|| panic!("{command}"));
                         let p = spec.params.iter().find(|p| p.name == *param).unwrap_or_else(|| panic!("{command} {param}"));

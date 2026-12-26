@@ -13,10 +13,12 @@
 mod client;
 mod dto;
 mod message;
+mod version;
 
 pub use client::{Client, ClientError};
 pub use dto::*;
 pub use message::*;
+pub use version::{BUILD, version};
 
 /// Raised when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;

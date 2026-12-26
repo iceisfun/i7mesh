@@ -8,8 +8,9 @@ use mesh_scene::CommandCall;
 use mesh_ui::{AppRequest, Shell};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 type Answer = Result<Value, ControlError>;
@@ -42,6 +43,18 @@ pub struct WindowApp {
     title: String,
     /// Unsaved changes have been dealt with. The window closes as soon as no request waits for an answer.
     leaving: bool,
+    /// Start again after that.
+    restart: bool,
+    end: Arc<Mutex<End>>,
+}
+
+/// How the window came to its end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    #[default]
+    Quit,
+    /// To be started again, with the file that was open.
+    Restart { file: Option<PathBuf> },
 }
 
 impl WindowApp {
@@ -60,6 +73,8 @@ impl WindowApp {
             unfitted: false,
             title: String::new(),
             leaving: false,
+            restart: false,
+            end: Arc::default(),
         })
     }
 
@@ -151,6 +166,11 @@ impl WindowApp {
                     self.leaving = true;
                     ctx.request_repaint();
                 }
+                AppRequest::Restart => {
+                    (self.leaving, self.restart) = (true, true);
+                    ctx.request_repaint();
+                }
+                AppRequest::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             }
         }
     }
@@ -254,6 +274,11 @@ impl eframe::App for WindowApp {
             Err(e) => eprintln!("i7mesh: settings were not saved: {e}"),
         }
         self.shell.end_recovery();
+        self.shell.end_updates();
+        if self.restart {
+            let file = self.shell.file().map(Path::to_owned);
+            *self.end.lock().unwrap_or_else(PoisonError::into_inner) = End::Restart { file };
+        }
     }
 }
 
@@ -266,7 +291,7 @@ fn fitted(size: [f32; 2], screen: [f32; 2]) -> Option<[f32; 2]> {
 
 /// Opens the window and runs until it closes. A size on the command line comes before the one in the
 /// settings.
-pub fn run_window(args: &Args, shell: Shell, settings: Settings) -> Result<(), String> {
+pub fn run_window(args: &Args, shell: Shell, settings: Settings) -> Result<End, String> {
     let place = settings.window.filter(|_| args.size.is_none());
     let size = args.size.or(place.map(|p| p.size)).unwrap_or(Args::DEFAULT_SIZE);
     let mut options = eframe::NativeOptions {
@@ -283,13 +308,17 @@ pub fn run_window(args: &Args, shell: Shell, settings: Settings) -> Result<(), S
     let control = args.control.clone();
     // A size that was asked for is the person's business, and a maximized window fits.
     let unfitted = args.size.is_none() && place.is_none_or(|p| !p.maximized);
+    let end = Arc::<Mutex<End>>::default();
+    let told = end.clone();
     let start = move |cc: &eframe::CreationContext<'_>| {
         let ctx = cc.egui_ctx.clone();
         let requests = control.map(|a| crate::serve(&a, move || ctx.request_repaint())).transpose()?;
         let app = WindowApp::new(cc, shell, requests).ok_or("the wgpu renderer is not available")?;
-        Ok(Box::new(WindowApp { settings, unfitted, ..app }) as Box<dyn eframe::App>)
+        Ok(Box::new(WindowApp { settings, unfitted, end: told, ..app }) as Box<dyn eframe::App>)
     };
-    eframe::run_native("i7mesh", options, Box::new(start)).map_err(|e| e.to_string())
+    eframe::run_native("i7mesh", options, Box::new(start)).map_err(|e| e.to_string())?;
+    let end = end.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Ok(end)
 }
 
 #[cfg(test)]

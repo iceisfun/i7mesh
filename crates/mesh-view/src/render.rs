@@ -635,7 +635,7 @@ impl<'a> Batch<'a> {
     fn grid(&mut self, device: &wgpu::Device) {
         let d = self.input.display;
         let mut lines = Vec::new();
-        if self.input.grid.visible && d.show_grid {
+        if self.input.grid.visible {
             marks::grid(self.input, &mut lines);
         }
         let u = self.world_uniform(Bias::Behind);
@@ -829,9 +829,12 @@ mod tests {
         r.run("create.box", json!({"width": 0.05, "height": 0.05, "depth": 0.05}));
         r.run("mesh.reverse", json!({}));
         r.run("select.clear", json!({}));
-        let empty =
-            Rig::new().shoot(ViewPreset::Front, DisplaySettings { show_grid: false, ..Default::default() }, &[])(110, 110);
-        let off = DisplaySettings { show_grid: false, ..Default::default() };
+        let empty = Rig::new().shoot(
+            ViewPreset::Front,
+            DisplaySettings { show_grid: false, show_axis_lines: false, ..Default::default() },
+            &[],
+        )(110, 110);
+        let off = DisplaySettings { show_grid: false, show_axis_lines: false, ..Default::default() };
         let wire = r.shoot(ViewPreset::Front, DisplaySettings { shading: Shading::Wireframe, ..off }, &[]);
         assert_eq!(wire(110, 110), empty);
         assert_ne!((74..77).map(|x| wire(x, 110)).collect::<Vec<_>>(), vec![empty; 3]);
@@ -854,7 +857,7 @@ mod tests {
             document: r.engine.document(),
             selection: &Selection::default(),
             view: &view,
-            display: &DisplaySettings { show_grid: false, ..Default::default() },
+            display: &DisplaySettings { show_grid: false, show_axis_lines: false, ..Default::default() },
             grid: &GridSettings::default(),
             palette: &Palette::default(),
             hover: None,

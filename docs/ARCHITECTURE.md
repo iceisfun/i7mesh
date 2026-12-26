@@ -48,6 +48,7 @@ Rules that keep it whole:
 | View: cameras, drawing, picking, manipulators | `crates/mesh-view` |
 | Interface and shell commands | `crates/mesh-ui` (`src/commands.rs`) |
 | Program, protocol, MCP, end-to-end tests | `crates/mesh-app`, `crates/mesh-control`, `crates/mesh-mcp` |
+| Updates, packages, releases | `crates/mesh-update`, `scripts/package.py`, `.github/workflows/release.yml` |
 
 Files of `mesh-ui`: `shell.rs` (state, dispatch, frame), `commands.rs` and
 `settings_commands.rs` (shell commands), `menus.rs` (menu
@@ -55,7 +56,8 @@ tree), `menu_bar.rs` (menus and palettes), `option_box.rs`, `keymap.rs`, `input.
 `viewport.rs` (pane drawing and gestures), `extend.rs` (double clicks), `hotbox.rs`, `radial.rs` (marking menus and
 context lists), `scrub.rs`, `shortcuts.rs` (Hotkey Editor), `prefs.rs` (values),
 `preferences.rs` (window), `recovery.rs`, `icons.rs`, `workspace.rs` (panes and layouts), `tools.rs`,
-`outliner.rs`, `channel_box.rs`, `merge.rs` (two programs on one profile), `shelf.rs`, `toolbox.rs`, `status_bar.rs`, `dialogs.rs`, `buttons.rs`,
+`outliner.rs`, `channel_box.rs`, `merge.rs` (two programs on one profile), `shelf.rs`, `toolbox.rs`, `status_bar.rs`, `dialogs.rs`, `updates.rs` (Help menu,
+state of an update), `buttons.rs`,
 `widgets.rs` (registry), `query.rs` (protocol state), `theme.rs`.
 
 ## Public interfaces
@@ -106,7 +108,10 @@ begin_drag}`, `Drag::update`; `support(Feature)`. No egui widgets.
 locate, *_dto}`,
 `merge_profile`, `widgets::all`.
 
-**mesh-control** `Method`, `Request`, `Response`, `ControlError`, the `*Dto` types, `Client`.
+**mesh-control** `Method`, `Request`, `Response`, `ControlError`, the `*Dto` types, `Client`, `version`, `BUILD`.
+
+**mesh-update** `Updater::{check, install, cancel, poll, state, progress}` (never blocks; a thread does the work),
+`Source`, `Install`, `clean_up`. Knows nothing of the interface.
 
 **mesh-app** `Headless::{new, call, image, serve}`, `WindowApp`, `Driver`, `Settings`, `serve`. Builds both
 programs, `i7mesh` and `i7mesh-mcp`.
@@ -172,7 +177,7 @@ commits it.
 Widget ids are listed at the top of `mesh-ui/src/widgets.rs`. Common ones: `menu.create`,
 `item.create.box`, `item.select.mode:face`, `option.create.box`, `options.create.box.field.width`,
 `options.create.box.apply`, `tearoff.create`, `palette.item.create.box`, `pane.persp`, `divider.0`,
-`outliner.Box1`, `channel.tx`, `dialog.unsaved.discard`, `status.message`.
+`outliner.Box1`, `channel.tx`, `dialog.unsaved.discard`, `status.message`, `status.update`, `dialog.updates.install`.
 
 Error codes: `parse unknown_method bad_params not_found not_visible unsupported internal io`, and from
 commands `unknown_command unavailable bad_parameter needs_selection busy scene operation failed`.
@@ -200,7 +205,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all                                       # rustfmt.toml sets the line width
 ```
 
-No test opens a window or touches a display. The end-to-end tests that cover everything at once:
+No test opens a window, touches a display or uses the network. The end-to-end tests that cover everything at once:
 `tests/basics.rs` (each basic task once, with pointer and keys only), `tests/tasks.rs` (whole pieces of work by
 hand), `tests/feedback.rs` (mistakes that were once made in what a click, key or message does), `tests/sweep.rs` (every command in every kind of selection, with undo and redo compared; every menu item,
 key and shelf button clicked or pressed; random input). `sweep.rs` picks up new commands by
@@ -218,8 +223,48 @@ Xvfb :97 -screen 0 1720x1080x24 -nolisten tcp &
 env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --profile none --control unix:/tmp/i7mesh.sock
 ```
 
-`scripts/package-windows.sh` builds the zip for Windows. `scripts/third-party.py` writes the names and licenses of all
-crates in it to `THIRD-PARTY.txt`, and paths of the build machine are kept out of the programs.
+## Releases and updates
+
+**Versions.** The version is `0.1.N`, where N is the number of the workflow run. `I7MESH_BUILD=N` stamps it into both
+programs at build time (`mesh-control/src/version.rs`): `--version`, Help > About, `hello`. Without it the version is
+`0.1.0-dev`, and such a program neither looks for updates by itself nor replaces itself.
+
+**Packages.** `scripts/package.py [TARGET]` builds `target/dist/i7mesh-<version>-<linux-x64.tar.gz|windows-x64.zip>`: one folder of
+the same name with both programs, `README.txt` and `THIRD-PARTY.txt` (from `scripts/third-party.py`). Paths of the build
+machine are kept out of the programs. `scripts/package-windows.sh` is the same for a cross build from Linux.
+
+**Workflow.** `.github/workflows/release.yml` tests and packages on Linux and Windows, tries each package (it draws
+something, and it replaces programs that run), and then releases both with `SHA256SUMS`. Nobody makes tags. Only the last
+job may write, and it runs nothing from the repository. Pull requests run the same without the release. GitHub counts
+the runs per workflow file: **renaming it starts again at 1**, so raise the version in `Cargo.toml` to 0.2.0 first.
+
+**Windows is built for `x86_64-pc-windows-msvc`** on Windows, with the C runtime linked in, so nothing else has to be
+installed. It is the native target of the system, the one that Rust, wgpu and winit are tested with most, and its programs start with
+Microsoft's own startup code. With `x86_64-pc-windows-gnu` a nightly toolchain once made programs that crashed before
+`main` on a real Windows 10; it stays for cross builds from Linux.
+
+**An update**, in `mesh-update`:
+
+1. `releases/latest/download/SHA256SUMS` names the newest version, its packages and their checksums. That is one request
+   without the GitHub API and its limits. Only HTTPS, also after redirects. A check at the start that gets no answer
+   says nothing; one that was asked for gives the reason.
+2. The package goes to a hidden folder beside the programs, with a limit on size and time, and has to have the checksum.
+3. Only the four known files are taken out, by their exact names inside the one expected folder. Any other name, a path
+   with `..`, a link or a second copy refuses the whole package.
+4. The new programs are started once with `--version` and have to answer with the new version.
+5. The files are swapped, `i7mesh` last. On Linux a rename replaces each in one step. Windows does not let go of a
+   program that runs but allows renaming it, so it becomes `i7mesh.old-0.1.56.exe`, and the next start removes it. A
+   failure takes everything back; if the process is killed at any point, every program that has its name is whole, old or
+   new. Only on Windows, between the two renames of one program, its name is missing for a moment; then
+   `i7mesh.old-0.1.56.exe` still starts and puts things right.
+6. Restart goes through the same question about unsaved work as closing, and passes on the options and the open file.
+
+A folder that cannot be written to is reported before anything is downloaded. Two programs do not update at once.
+
+The address is fixed in the program. A debug build takes `I7MESH_TEST_RELEASE_PORT`, a port on this computer, for tests with
+a server of their own; a release build does not contain it, which `package.py` checks. Headless programs and those
+that tests start never look for updates. To try packages with the updater:
+`I7MESH_PACKAGES=$PWD/target/dist cargo test -p mesh-update --test package -- --ignored`.
 
 ## Decisions
 
@@ -356,6 +401,12 @@ crates in it to `THIRD-PARTY.txt`, and paths of the build machine are kept out o
 - **Saving** writes a temporary file, reads it back with all checks, compares it with the scene and only then
   replaces the old file. Records of other programs are kept.
 - **Exports** are +Y up unless `up` is `z`, which turns the part for programs that expect +Z up.
+- **Grid lines and origin axis lines** are separate switches of each pane (`view.toggle` with `grid` or `axis_lines`).
+  Without the axis lines an ordinary grid line runs through the origin. The switches of the whole program (Display >
+  Grid, and Axes in its options) hide them everywhere; a pane that then turns them on says why nothing shows. A
+  profile from before the second switch gives it the value of the first.
+- **Checksums are not signatures.** They come from the same release as the package, so they protect against damaged
+  downloads, not against someone who can publish releases.
 - **Reversed depth** with an infinite far plane; the scene can lie far from the origin.
 
 ## The solid kernel
@@ -473,6 +524,12 @@ What is done around it:
 | `file.recover` | shell | id, discard | works |
 | `file.save` | shell | overwrite | works |
 | `file.save_as` | shell | path, overwrite | works |
+| `help.cancel_update` | shell |  | works |
+| `help.check_updates` | shell |  | works |
+| `help.documentation` | shell |  | works |
+| `help.install_update` | shell |  | works |
+| `help.report_issue` | shell |  | works |
+| `help.restart` | shell | discard | works |
 | `keys.bind` | shell | keys*, command*, params, instead_of, replace | works |
 | `keys.export` | shell | path, overwrite | works |
 | `keys.import` | shell | path | works |
@@ -514,7 +571,7 @@ What is done around it:
 | `panel.toggle` | shell | panel* | works |
 | `preferences.get` | shell |  | works |
 | `preferences.reset` | shell | page | works |
-| `preferences.set` | shell | ui_scale, theme, accent, tooltip_delay, double_click_time, hotbox_delay, marking_delay, scrub_speed, background_color, grid_color, wire_color, selection_color, hover_color, navigation, orbit_drag, pan_drag, zoom_drag, orbit_speed, zoom_speed, wheel_reversed, zoom_to_pointer, handle_size, handle_reach, snap_follows_grid, snap_step, rotate_step, scale_step, snap_reach, pick_reach, marquee_encloses, hover_highlight, double_click_extends, new_scene_unit, autosave_minutes, open_last, recent_limit | works |
+| `preferences.set` | shell | ui_scale, theme, accent, tooltip_delay, double_click_time, hotbox_delay, marking_delay, scrub_speed, background_color, grid_color, wire_color, selection_color, hover_color, navigation, orbit_drag, pan_drag, zoom_drag, orbit_speed, zoom_speed, wheel_reversed, zoom_to_pointer, handle_size, handle_reach, snap_follows_grid, snap_step, rotate_step, scale_step, snap_reach, pick_reach, marquee_encloses, hover_highlight, double_click_extends, new_scene_unit, autosave_minutes, open_last, check_updates, recent_limit | works |
 | `project.browse` | shell |  | planned |
 | `project.connect` | shell |  | planned |
 | `project.promote` | shell |  | planned |

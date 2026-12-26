@@ -1,0 +1,4 @@
+# The same bytes on every system: tests compare texts, and Windows runners would change the line ends.
+* text=auto eol=lf
+*.i7mesh binary
+*.png binary

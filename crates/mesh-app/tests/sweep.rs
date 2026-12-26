@@ -185,8 +185,17 @@ fn sweep(all: &[CommandDto], state: &str) -> (BTreeSet<String>, BTreeMap<String,
     (worked, refused, problems)
 }
 
-/// Undo is used on every other command. Deleting a recovered copy needs a crash before it.
-const NOT_ALONE: &[&str] = &["edit.undo", "file.quit", "file.discard_recovered"];
+/// Undo is used on every other command. Deleting a recovered copy needs a crash before it, and updates
+/// a server; `updates.rs` has one.
+const NOT_ALONE: &[&str] = &[
+    "edit.undo",
+    "file.quit",
+    "file.discard_recovered",
+    "help.check_updates",
+    "help.install_update",
+    "help.cancel_update",
+    "help.restart",
+];
 
 #[test]
 fn every_command_works_or_says_why_not_and_undo_restores_everything() {

@@ -98,7 +98,7 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "i7mesh", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "i7mesh", "version": mesh_control::version()},
                     "instructions": INSTRUCTIONS,
                 }))
             }

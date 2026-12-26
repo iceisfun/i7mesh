@@ -7,6 +7,7 @@ use std::process::ExitCode;
 pub const USAGE: &str = "\
 usage: i7mesh-mcp [--app PROGRAM] [APP OPTIONS...]
        i7mesh-mcp --connect SOCKET
+       i7mesh-mcp --version
 
 Serves MCP on standard input and output. By default it starts the i7mesh next to this program,
 headless, and passes the options on to it (such as --size 1600x1000). With --connect it joins one
@@ -36,6 +37,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Launch>, Strin
 
 /// Serves until standard input ends.
 pub fn main(args: impl Iterator<Item = String>) -> ExitCode {
+    let mut args = args.peekable();
+    // Only alone and first: elsewhere it may belong to the program.
+    if args.next_if(|a| a == "--version").is_some() {
+        println!("i7mesh-mcp {}", mesh_control::version());
+        return ExitCode::SUCCESS;
+    }
     let mut server = match parse(args) {
         Ok(Some(l)) => Server::new(l),
         Ok(None) => {

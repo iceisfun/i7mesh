@@ -2,7 +2,7 @@
 
 **A 3D polygon modeling tool, in active development.**
 
-> **Status: early development (0.1.0).** This is a foundation, not a finished modeler. Expect missing
+> **Status: early development (0.1).** This is a foundation, not a finished modeler. Expect missing
 > features, rough edges and changes that break things, possibly including the file format. Keep copies of
 > anything you care about. [docs/STATUS.md](docs/STATUS.md) lists what works and what does not.
 
@@ -19,7 +19,27 @@ the same way.
 
 What does not work yet is visible but disabled, and says why when you point at it.
 
-## Run
+## Install
+
+Take the package for your system from the [latest release](https://github.com/iceisfun/i7mesh/releases/latest)
+and unpack it into a folder of its own that you can write to:
+
+| System | Package |
+|---|---|
+| Windows 10 and 11, x64 | `i7mesh-<version>-windows-x64.zip`, then start `i7mesh.exe` |
+| Linux, x64, glibc 2.39 or newer (such as Ubuntu 24.04), with a Vulkan driver | `i7mesh-<version>-linux-x64.tar.gz`, then start `i7mesh` |
+
+`SHA256SUMS` in the release has the checksums. The programs are not signed, so Windows may ask before the first
+start. If the program does not start there, see `%TEMP%\i7mesh-error.log`.
+
+**Updates.** A released i7mesh looks for a newer release when its window starts and shows a button at the top right if
+there is one. It installs nothing by itself: Help > Check for Updates downloads the release when you say so, compares
+its checksum, replaces the programs in their folder and offers a restart, which asks about unsaved work first. If
+anything goes wrong on the way, the old version stays. The check is a plain download of one small file from GitHub,
+which sees your address and the version of the program and nothing else; Preferences > Interface > Updates
+turns it off. Programs that you build yourself say `0.1.0-dev` and do not replace themselves.
+
+## Run from source
 
 Needs Rust (`rust-toolchain.toml` selects the version) and, on Linux, a Vulkan driver. All commands run in the
 repository root.
@@ -51,22 +71,24 @@ First steps:
 | Extrude, bevel | Ctrl+E, Ctrl+B |
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z |
 | Keep a menu open | the dashed line at its top |
-| See and change the keys | Window > Hotkey Editor |
+| See and change the keys | Window > Hotkey Editor, or Help > Keyboard Shortcuts |
+| Grid lines, origin axis lines and more, for one pane | Show menu of the pane |
 | Colors, size, mouse, snapping, units | Window > Preferences |
 | Options of a shelf or tool button | double click or right click, also while it is disabled |
 
 Numbers take units, fractions and sums, and changes of the old value: `25 mm`, `1/8 in`, `1 ft 6 in`,
 `50 mm - 1/8 in`, `+=5 mm`, `*=2`.
 
-### Windows 10
+### Packages
 
-`scripts/package-windows.sh` cross-compiles a zip with `i7mesh.exe` from Linux. It needs mingw-w64, `zip` and Python,
-and puts the licenses of the libraries into the zip.
-If the program does not start, see `%TEMP%\i7mesh-error.log`.
+`python3 scripts/package.py` builds the package for the system it runs on into `target/dist`, with the licenses of the
+libraries. `scripts/package-windows.sh` cross-compiles one for Windows from Linux to try things out; it needs mingw-w64.
+The released ones are built by [GitHub Actions](.github/workflows/release.yml) from every push to `master` that passes
+the tests.
 
 ## Feedback
 
-Open an issue, one per problem or request: what you did, what you expected and what happened. A screenshot helps.
+[Open an issue](https://github.com/iceisfun/i7mesh/issues/new) (also Help > Report an Issue), one per problem or request: what you did, what you expected and what happened. A screenshot helps.
 
 ## Use it from Claude Code
 
@@ -127,7 +149,7 @@ The methods are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#control-pr
 cargo test --workspace
 ```
 
-Nothing opens a window or needs a display. Pictures are drawn by the software renderer (Mesa llvmpipe),
+Nothing opens a window, needs a display or uses the network. Pictures are drawn by the software renderer (Mesa llvmpipe),
 so they do not depend on the graphics card. The end-to-end tests are in `crates/mesh-app/tests`:
 `basics.rs` does each basic task once with pointer and keyboard, `tasks.rs` does whole pieces of work the
 same way, `sweep.rs` tries every command, menu item, key and shelf button, and the others go through one

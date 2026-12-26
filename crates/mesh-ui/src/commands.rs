@@ -35,10 +35,20 @@ const fn planned(id: &'static str, label: &'static str, help: &'static str, why:
 
 const PRESETS: &[&str] = &["perspective", "top", "front", "side"];
 const SHADINGS: &[&str] = &["wireframe", "solid", "textured"];
-const TOGGLES: &[&str] = &["wire_overlay", "xray", "backface_cull", "grid", "statistics", "lock_rotation", "origin", "view_axes"];
+const TOGGLES: &[&str] =
+    &["wire_overlay", "xray", "backface_cull", "grid", "axis_lines", "statistics", "lock_rotation", "origin", "view_axes"];
 /// The same as in the menus.
-const TOGGLE_LABELS: &[&str] =
-    &["Wire on Shaded", "X-Ray", "Hide Back Faces", "Grid", "Statistics", "Lock Rotation", "Origin", "View Axes"];
+const TOGGLE_LABELS: &[&str] = &[
+    "Wire on Shaded",
+    "X-Ray",
+    "Hide Back Faces",
+    "Grid Lines",
+    "Origin Axis Lines",
+    "Statistics",
+    "Lock Rotation",
+    "Origin Mark",
+    "View Axes",
+];
 const SMOOTH: &[&str] = &["off", "cage_and_smooth", "smooth"];
 const PANES: &[&str] = &["top", "persp", "front", "side"];
 const PANELS: &[&str] = &["outliner", "channels", "shelf", "toolbox"];
@@ -279,8 +289,15 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
                 return Err(CommandError::BadParameter { name: "what".into(), problem: "is unknown".into() });
             };
             *flag = !*flag;
-            let state = if *flag { "on" } else { "off" };
-            Ok(CommandOutcome::message(format!("{} {state}", TOGGLE_LABELS[index(TOGGLES, what)])))
+            let on = *flag;
+            let label = TOGGLE_LABELS[index(TOGGLES, what)];
+            // A switch for all panes may still hide them.
+            let hidden = match what {
+                "grid" | "axis_lines" if on && !s.grid.visible => ", but Display > Grid hides them in all panes",
+                "axis_lines" if on && !s.grid.show_axes => ", but the axes are off in the Grid Settings",
+                _ => "",
+            };
+            Ok(CommandOutcome::message(format!("{label} {}{hidden}", if on { "on" } else { "off" })))
         },
     ),
     cmd(
@@ -295,7 +312,7 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
             Ok(CommandOutcome::message(shown[index(SMOOTH, level)]))
         },
     ),
-    cmd(shell("display.grid_toggle", "Grid", "Show or hide the grid in all panes"), |s, _| {
+    cmd(shell("display.grid_toggle", "Grid", "Show or hide grid and axis lines in all panes"), |s, _| {
         s.grid.visible = !s.grid.visible;
         Ok(CommandOutcome::message(if s.grid.visible { "Grid on" } else { "Grid off" }))
     }),
@@ -623,6 +640,7 @@ fn display_flag<'a>(s: &'a mut Shell, id: PaneId, what: &str) -> Option<&'a mut 
         "xray" => &mut d.xray,
         "backface_cull" => &mut d.backface_cull,
         "grid" => &mut d.show_grid,
+        "axis_lines" => &mut d.show_axis_lines,
         "statistics" => &mut d.show_statistics,
         "origin" => &mut d.show_origin,
         "view_axes" => &mut d.show_view_axes,
@@ -796,6 +814,7 @@ impl Shell {
                 "xray" => d.xray,
                 "backface_cull" => d.backface_cull,
                 "grid" => d.show_grid,
+                "axis_lines" => d.show_axis_lines,
                 "statistics" => d.show_statistics,
                 "origin" => d.show_origin,
                 "view_axes" => d.show_view_axes,

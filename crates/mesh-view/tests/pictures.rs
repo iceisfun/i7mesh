@@ -183,6 +183,7 @@ fn shading_modes_and_xray() {
     for gpu in gpus() {
         let mut p = Pane::new(ViewPreset::Front);
         p.display.show_grid = false;
+        p.display.show_axis_lines = false;
         p.display.show_origin = false;
         p.box_at([0.0, 0.0, 0.0], 0.06);
         p.box_at([0.0, 0.0, -0.1], 0.02);
@@ -222,6 +223,7 @@ fn hover_and_selection_are_distinct() {
     for gpu in gpus() {
         let mut p = Pane::new(ViewPreset::Front);
         p.display.show_grid = false;
+        p.display.show_axis_lines = false;
         p.display.show_origin = false;
         let a = p.box_at([-0.04, 0.0, 0.0], 0.03);
         let b = p.box_at([0.02, 0.0, 0.0], 0.03);
@@ -303,6 +305,7 @@ fn smooth_surfaces_blend_and_boxes_stay_flat() {
         // A 24-sided tube, seen from the front.
         let mut p = Pane::new(ViewPreset::Front);
         p.display.show_grid = false;
+        p.display.show_axis_lines = false;
         p.display.show_origin = false;
         let points: Vec<DVec3> = (0..48)
             .map(|i| {
@@ -361,6 +364,7 @@ fn framing_brings_everything_into_view_in_every_pane() {
         for preset in ViewPreset::ALL {
             let mut p = Pane::new(preset);
             p.display.show_grid = false;
+            p.display.show_axis_lines = false;
             p.display.show_origin = false;
             p.display.show_view_axes = false;
             let empty = p.shoot(&gpu, "frame-empty");
@@ -386,7 +390,8 @@ fn the_marquee_agrees_with_the_picture() {
     // compare. The picture is the reference for the CPU buffer.
     for gpu in gpus() {
         let mut p = Pane::new(ViewPreset::Perspective);
-        p.display = DisplaySettings { show_grid: false, show_origin: false, show_view_axes: false, ..p.display };
+        p.display =
+            DisplaySettings { show_grid: false, show_axis_lines: false, show_origin: false, show_view_axes: false, ..p.display };
         for i in 0..5 {
             let t = f64::from(i);
             p.box_at([t * 0.013 - 0.03, (t * 1.7).sin() * 0.02, (t * 2.3).cos() * 0.04], 0.025);
@@ -446,6 +451,7 @@ fn the_smooth_preview_rounds_the_picture_and_leaves_the_mesh_alone() {
     for gpu in gpus() {
         let mut p = Pane::new(ViewPreset::Front);
         p.display.show_grid = false;
+        p.display.show_axis_lines = false;
         p.display.show_origin = false;
         p.box_at([0.0, 0.0, 0.0], 0.08);
         p.run("select.clear", json!({}));
@@ -479,6 +485,39 @@ fn a_surface_lying_on_the_grid_covers_it() {
             for k in -9..=9 {
                 let at = p.at([f64::from(i) * 0.002, 0.0, f64::from(k) * 0.002]);
                 assert_eq!(shot.at(at), color, "{i} {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_lines_and_axis_lines_are_drawn_independently_in_every_view() {
+    for gpu in gpus() {
+        for preset in ViewPreset::ALL {
+            let mut p = Pane::new(preset);
+            p.display = DisplaySettings { show_origin: false, show_view_axes: false, ..p.display };
+            let (u, v) = preset.grid_axes();
+            // Between two lines of the other direction, on an axis and on another major line.
+            let on_u = p.at((u * 0.025).into());
+            let on_v = p.at((v * 0.025).into());
+            let on_line = p.at((u * 0.025 + v * 0.02).into());
+            let mut shoot = |lines, axes| {
+                p.display.show_grid = lines;
+                p.display.show_axis_lines = axes;
+                p.shoot(&gpu, &format!("lines-{lines}-axes-{axes}-{preset:?}"))
+            };
+            let none = shoot(false, false);
+            let bare = none.at(DVec2::ZERO);
+            assert!(none.data.as_chunks::<4>().0.iter().all(|c| c[..3] == bare), "{preset:?}: nothing is left");
+            let coloured = |c: [u8; 3]| c.iter().max().unwrap() - c.iter().min().unwrap() > 60;
+            let drawn = |c: [u8; 3]| (0..3).any(|i| c[i].abs_diff(bare[i]) > 25);
+            for (lines, axes) in [(true, true), (true, false), (false, true)] {
+                let shot = shoot(lines, axes);
+                let what = format!("{preset:?}: lines {lines}, axes {axes}");
+                assert_eq!(shot.has(on_u, 1, coloured), axes, "{what}");
+                assert_eq!(shot.has(on_v, 1, coloured), axes, "{what}");
+                assert!(shot.has(on_u, 1, drawn) && shot.has(on_v, 1, drawn), "{what}: the grid has no gap at 0");
+                assert_eq!(shot.has(on_line, 1, drawn), lines, "{what}");
             }
         }
     }

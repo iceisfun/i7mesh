@@ -37,6 +37,7 @@ mod status_bar;
 mod theme;
 mod toolbox;
 mod tools;
+mod updates;
 mod viewport;
 pub mod widgets;
 mod workspace;
