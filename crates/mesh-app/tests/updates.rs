@@ -28,6 +28,8 @@ fn until(app: &mut App, what: &str, done: impl Fn(&mut App) -> bool) {
         std::thread::sleep(Duration::from_millis(5));
         app.ok("ui.step", json!({"frames": 1}));
     }
+    // A window that changed takes a frame to find its size: a click before that can miss its button.
+    app.ok("ui.step", json!({"frames": 3}));
 }
 
 fn app_with(installed: &Installed, server: &Server) -> App {
@@ -51,8 +53,8 @@ fn an_update_by_hand_from_the_menu_to_the_restart() {
     until(&mut app, "it is offered again", |a| a.find("dialog.updates.install").is_some());
     server.set(&blob, Answer::Body(package));
     app.click("dialog.updates.install");
-    // Work goes on meanwhile.
-    app.click("dialog.updates.close");
+    // Work goes on meanwhile. The window moves its buttons when the download ends, so a key closes it.
+    app.key("Escape", &[]);
     app.run("create.box", json!({}));
     until(&mut app, "it is installed", |a| a.find("status.update").is_some_and(|w| w.label.contains("Restart")));
     assert_eq!(installed.versions(), ["0.1.7", "0.1.7"]);
