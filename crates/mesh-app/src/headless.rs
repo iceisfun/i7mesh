@@ -90,6 +90,10 @@ impl Headless {
             renderer.free_texture(&id);
         }
         drop(renderer);
+        // A window is held back by the screen. Without one, frames can be made faster than a slow device
+        // draws them, and their buffers pile up until there is no memory left. A failure shows at the
+        // next use of the device.
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let requests = self.shell.take_requests();
         self.done |= requests.iter().any(|r| matches!(r, AppRequest::Quit | AppRequest::Restart));
         self.asked.extend(requests);
