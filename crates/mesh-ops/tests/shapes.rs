@@ -173,7 +173,7 @@ fn subdivision_keeps_the_topology_and_rounds() {
     solid(&t, &subdivide(&t, 1).unwrap(), 0);
     solid(&cylinder(9, 1), &subdivide(&cylinder(9, 1), 2).unwrap(), 2);
     assert!(subdivide(&m, 0).is_err());
-    let big = Primitive::Plane { width: 1.0, depth: 1.0, sub_width: 1000, sub_depth: 100 }.build().unwrap();
+    let big = Primitive::Plane { width: 1.0, depth: 1.0, sub_width: 1000, sub_depth: 200 }.build().unwrap();
     assert!(subdivide(&big, 6).unwrap_err().to_string().contains("limit"));
 }
 

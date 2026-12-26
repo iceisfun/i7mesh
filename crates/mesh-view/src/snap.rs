@@ -66,7 +66,8 @@ pub fn snap_at(view: &View, doc: &Document, kind: SnapKind, moving: &Selection, 
         let item = |c: ComponentId| SelectionItem::component(o.node, c);
         match kind {
             SnapKind::Vertex => {
-                for v in o.mesh.vertices().iter().filter(|v| !moves(&v.id)) {
+                let near = o.near(&scene, false, pos, tolerance);
+                for v in near.into_iter().map(|i| &o.mesh.vertices()[i as usize]).filter(|v| !moves(&v.id)) {
                     let p = o.position(v.id);
                     if let Some(s) = scene.eye.project(p) {
                         add(item(v.id.into()), p, s);
@@ -74,7 +75,8 @@ pub fn snap_at(view: &View, doc: &Document, kind: SnapKind, moving: &Selection, 
                 }
             }
             SnapKind::Edge => {
-                for e in o.mesh.edges().iter().filter(|e| !e.v.iter().any(moves)) {
+                let near = o.near(&scene, true, pos, tolerance);
+                for e in near.into_iter().map(|i| &o.mesh.edges()[i as usize]).filter(|e| !e.v.iter().any(moves)) {
                     let Some(s) = scene.eye.segment(o.position(e.v[0]), o.position(e.v[1])) else { continue };
                     let (at, _) = s.nearest(pos);
                     let (world, depth) = s.at(at);

@@ -22,6 +22,7 @@ pub(crate) enum Dialog {
     Recover,
     /// Something the person has to know before going on.
     Notice {
+        heading: &'static str,
         text: String,
     },
     /// The state of the updater.
@@ -70,7 +71,7 @@ pub(crate) fn show(shell: &mut Shell, ctx: &Context) {
             Dialog::Changed { path } => changed(shell, ui, path),
             Dialog::File(f) => file(shell, ui, f),
             Dialog::Recover => recover(shell, ui),
-            Dialog::Notice { text } => notice(ui, text),
+            Dialog::Notice { heading, text } => notice(ui, heading, text),
             Dialog::Updates => crate::updates::window(shell, ui),
             Dialog::About => about(ui),
         }
@@ -262,8 +263,8 @@ fn recover(shell: &mut Shell, ui: &mut Ui) -> bool {
     stay & !button(ui, "dialog.recover.close", "Later", None)
 }
 
-fn notice(ui: &mut Ui, text: &str) -> bool {
-    ui.heading("Settings");
+fn notice(ui: &mut Ui, heading: &str, text: &str) -> bool {
+    ui.heading(heading);
     ui.label(text).tag("dialog.notice.text", text, "label");
     ui.add_space(8.0);
     !button(ui, "dialog.notice.close", "Close", None)

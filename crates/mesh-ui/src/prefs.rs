@@ -85,7 +85,7 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
     // Units.
     ParamSpec::choice("new_scene_unit", "Unit of new scenes", UNITS, "mm").help("A file keeps its own unit"),
     // Files.
-    ParamSpec::number("autosave_minutes", "Recovery copy every (min)", 5.0)
+    ParamSpec::number("autosave_minutes", "Recovery copy every (min)", 1.0)
         .range(0.0, 240.0)
         .help("Minutes between copies of unsaved work, kept for after a crash; 0 makes none. Your own file is never touched"),
     ParamSpec::bool("open_last", "Open the last file at the start", false).help("Unless a file is named"),
@@ -267,7 +267,7 @@ impl Default for Prefs {
             hover_highlight: true,
             double_click_extends: true,
             new_scene_unit: LengthUnit::Mm,
-            autosave_minutes: 5.0,
+            autosave_minutes: 1.0,
             open_last: false,
             check_updates: true,
             recent_limit: 12,

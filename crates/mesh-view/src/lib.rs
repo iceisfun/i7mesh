@@ -30,6 +30,7 @@ mod render;
 mod snap;
 mod target;
 mod text;
+mod upload;
 
 pub use camera::{Camera, Projected, Projection, View, ViewPreset};
 pub use display::{DisplaySettings, GridSettings, Palette, Shading, SmoothPreview};

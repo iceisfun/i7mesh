@@ -4,6 +4,7 @@
 //! tests all call [`Engine::run`] (through `mesh_ui::Shell::dispatch`, which also handles the view
 //! and file commands) or drive a [`Session`] for interactive edits.
 
+mod budget;
 pub mod command;
 pub mod commands;
 mod document;

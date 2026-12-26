@@ -1,6 +1,6 @@
 use crate::driver::{Driver, InputFrame, Step, status};
-use crate::gpu::adapter_name;
-use crate::{Args, Incoming, Settings, image_out, window_setup};
+use crate::gpu::{Alarm, adapter_name};
+use crate::{Args, Incoming, Settings, image_out, watch, window_setup};
 use egui::{ColorImage, Context, Event, RawInput, Ui, ViewportBuilder, ViewportCommand};
 use egui_wgpu::RenderState;
 use mesh_control::{ControlError, Response, ScreenshotParams};
@@ -46,6 +46,13 @@ pub struct WindowApp {
     /// Start again after that.
     restart: bool,
     end: Arc<Mutex<End>>,
+    alarm: Alarm,
+    /// Graphics errors so far.
+    errors: usize,
+    /// The revision that was last described for the log.
+    described: u64,
+    /// See [`watch::fail_on_purpose`].
+    fail: Option<(String, Instant)>,
 }
 
 /// How the window came to its end.
@@ -61,6 +68,8 @@ impl WindowApp {
     /// `None` without a wgpu renderer.
     pub fn new(cc: &eframe::CreationContext<'_>, shell: Shell, requests: Option<Receiver<Incoming>>) -> Option<Self> {
         let gpu = cc.wgpu_render_state.clone()?;
+        let (alarm, ctx) = (Alarm::default(), cc.egui_ctx.clone());
+        alarm.listen(&gpu.device, move || ctx.request_repaint());
         Some(WindowApp {
             shell,
             driver: Driver::new("windowed", adapter_name(&gpu)),
@@ -75,6 +84,10 @@ impl WindowApp {
             leaving: false,
             restart: false,
             end: Arc::default(),
+            alarm,
+            errors: 0,
+            described: 0,
+            fail: None,
         })
     }
 
@@ -158,6 +171,73 @@ impl WindowApp {
         }
     }
 
+    /// Reacts to what the graphics device and the system report.
+    fn heed(&mut self, ctx: &Context) {
+        let engine = self.shell.engine();
+        if self.described != engine.revision() {
+            self.described = engine.revision();
+            let doc = engine.document();
+            let faces: usize = doc.shapes().map(|s| s.mesh.faces().len()).sum();
+            let step = engine.last_step().map_or("nothing done yet", |(label, _)| label);
+            let name = adapter_name(&self.gpu);
+            watch::doing(format!("last step: {step}; {} objects, {faces} faces; {name}", doc.node_count()));
+        }
+        if self.fail.as_ref().is_some_and(|(_, at)| Instant::now() >= *at)
+            && let Some((how, _)) = self.fail.take()
+        {
+            self.fail_now(&how);
+        } else if let Some((_, at)) = &self.fail {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+        }
+        let trouble = self.alarm.take();
+        for e in trouble.errors {
+            self.errors += 1;
+            // A broken state can report the same thing in every frame.
+            if self.errors <= 20 {
+                watch::log_failure(&format!("graphics error: {e}"));
+                self.shell.warn(format!("The graphics device reports an error: {}", e.lines().next().unwrap_or_default()));
+            }
+        }
+        if let Some(why) = trouble.lost {
+            watch::log_failure(&format!("the graphics device was lost: {why}"));
+            self.leave_at_once(watch::DEVICE_LOST);
+        }
+        if trouble.alone {
+            self.leave_at_once(0);
+        }
+    }
+
+    /// Ends the process with nothing but the work saved: a lost device can hold up everything else.
+    fn leave_at_once(&mut self, code: u8) {
+        match self.shell.rescue() {
+            Ok(true) => watch::log("a recovery copy was written"),
+            Ok(false) => {}
+            Err(e) => watch::log(&format!("no recovery copy could be written: {e}")),
+        }
+        if self.settings.save(&self.shell).is_err() {
+            watch::log("the settings were not saved");
+        }
+        std::process::exit(code.into());
+    }
+
+    fn fail_now(&self, how: &str) {
+        #[expect(unconditional_recursion, reason = "it is there to run out of stack")]
+        fn deeper(n: u64) -> u64 {
+            std::hint::black_box([n; 1000])[0] + deeper(n + 1)
+        }
+        match how {
+            "panic" => panic!("on purpose"),
+            "abort" => std::process::abort(),
+            "stack" => drop(std::hint::black_box(deeper(0))),
+            "memory" => {
+                // More than there can be.
+                std::alloc::handle_alloc_error(std::alloc::Layout::new::<[u64; 1 << 20]>());
+            }
+            "graphics" => self.alarm.change(|t| t.lost = Some("on purpose".into())),
+            _ => {}
+        }
+    }
+
     /// Does what the interface asks of its window.
     fn obey(&mut self, ctx: &Context) {
         for r in self.shell.take_requests() {
@@ -237,6 +317,7 @@ impl eframe::App for WindowApp {
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.heed(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.shell.dispatch(&CommandCall::new("file.quit")).ok();
@@ -314,7 +395,13 @@ pub fn run_window(args: &Args, shell: Shell, settings: Settings) -> Result<End, 
         let ctx = cc.egui_ctx.clone();
         let requests = control.map(|a| crate::serve(&a, move || ctx.request_repaint())).transpose()?;
         let app = WindowApp::new(cc, shell, requests).ok_or("the wgpu renderer is not available")?;
-        Ok(Box::new(WindowApp { settings, unfitted, end: told, ..app }) as Box<dyn eframe::App>)
+        let (alarm, ctx) = (app.alarm.clone(), cc.egui_ctx.clone());
+        watch::when_alone(move || {
+            alarm.change(|t| t.alone = true);
+            ctx.request_repaint();
+        });
+        let fail = watch::fail_on_purpose().map(|(how, wait)| (how, Instant::now() + wait));
+        Ok(Box::new(WindowApp { settings, unfitted, fail, end: told, ..app }) as Box<dyn eframe::App>)
     };
     eframe::run_native("i7mesh", options, Box::new(start)).map_err(|e| e.to_string())?;
     let end = end.lock().unwrap_or_else(PoisonError::into_inner).clone();

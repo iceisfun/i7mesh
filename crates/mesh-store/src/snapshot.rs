@@ -3,13 +3,14 @@ use crate::json::{Fields, to_bytes};
 use crate::polygon::{apply_attributes, encode_attributes};
 use crate::scene_record::{Kind, MAX_DEPTH, NodeRecord, decode_materials, encode_materials};
 use crate::{StoreError, atomic, decode_polygon, encode_polygon};
+use mesh_core::memory::{Memory, text};
 use mesh_core::{LengthUnit, NodeId, ShapeId};
-use mesh_ops::PrimitiveSource;
+use mesh_ops::{FACE_BYTES, PrimitiveSource};
 use mesh_scene::{Document, Node, Payload, RawObject, SelectionItem, Shape, StoredShape};
 use mesh_topology::PolyMesh;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,6 +43,16 @@ pub struct SaveReport {
 /// parts are written back byte for byte.
 pub fn load(path: &Path) -> Result<LoadReport, StoreError> {
     let c = container::read(path)?;
+    // A quad with its share of vertices and edges is about 190 bytes in a polygon record.
+    let polygons: u64 = c.objects.values().filter(|o| o.kind == POLYGON).map(|o| o.data.len() as u64).sum();
+    let need = polygons / 190 * FACE_BYTES;
+    if let Some(left) = room_for(need).err() {
+        return Err(StoreError::TooLarge(format!(
+            "the scene needs about {} of memory, but only {} can be used now",
+            text(need),
+            text(left)
+        )));
+    }
     let mut warnings = Vec::new();
     if c.unreachable > 0 {
         warnings.push(format!("{} unused records are left out when the file is saved", c.unreachable));
@@ -160,7 +171,7 @@ fn read_nodes(doc: &mut Document, objects: &Objects, scene: &Record, warnings: &
 
     // Parents first, brothers and sisters in list order.
     let refs: HashMap<&str, &str> = scene.get(|m| m.refs())?.into_iter().collect();
-    let mut parts = Parts { objects, loaded: HashMap::new(), meshes: HashMap::new() };
+    let mut parts = Parts { objects, loaded: HashMap::new(), meshes: HashMap::new(), finished: HashMap::new() };
     let mut open: Vec<(usize, usize)> = children.get(&None).into_iter().flatten().rev().map(|i| (0, *i)).collect();
     while let Some((depth, i)) = open.pop() {
         let n = &nodes[i];
@@ -204,6 +215,9 @@ struct Parts<'a> {
     objects: &'a Objects,
     loaded: HashMap<String, ShapeId>,
     meshes: HashMap<String, PolyMesh>,
+    /// By the records of the surface and of the attributes. Copies share their mesh again, as they did when
+    /// they were saved.
+    finished: HashMap<(String, Option<String>), Arc<PolyMesh>>,
 }
 
 impl Parts<'_> {
@@ -217,18 +231,25 @@ impl Parts<'_> {
             warnings.push(format!("the creation inputs of '{}' are not known to this version", fields.label));
         }
         let surface = part.get(|m| m.reference("surface"))?;
+        let attributes = part.get(|m| m.refs())?.into_iter().find(|(a, _)| *a == "attributes").map(|(_, d)| d);
         let mut mesh = self.surface(surface)?;
-        if let Some(a) = part.get(|m| m.refs())?.into_iter().find(|(a, _)| *a == "attributes").map(|(_, d)| d) {
+        let key = (surface.to_owned(), attributes.map(str::to_owned));
+        let known = self.finished.get(&key).cloned();
+        let mut fits = true;
+        if let Some(a) = attributes.filter(|_| known.is_none()) {
             let o = self.objects.get(a).filter(|o| o.kind == ATTRIBUTES);
             // Another version was reported with the unknown kinds.
             if let Some(o) = o {
                 let done = apply_attributes(&mesh, surface, &o.data).map_err(|e| rename(e, name_of(ATTRIBUTES, a)))?;
                 match done {
                     Some(m) => mesh = m,
-                    None => warnings.push(format!(
-                        "the uvs, hard edges and materials of '{}' belong to other geometry and were dropped",
-                        fields.label
-                    )),
+                    None => {
+                        fits = false;
+                        warnings.push(format!(
+                            "the uvs, hard edges and materials of '{}' belong to other geometry and were dropped",
+                            fields.label
+                        ));
+                    }
                 }
             }
         }
@@ -239,6 +260,11 @@ impl Parts<'_> {
         if doc.shape(id).is_some() {
             // Two revisions of one published part in the same scene.
             id = ShapeId::new();
+        }
+        let mesh = known.unwrap_or_else(|| Arc::new(mesh));
+        if fits {
+            // One that does not fit is reported for every part.
+            self.finished.insert(key, mesh.clone());
         }
         let stored = Some(StoredShape { part: digest.to_owned(), surface: surface.to_owned() });
         doc.insert_shape(Shape { id, stored, source: fields.source, meta: fields.meta, ..Shape::new(fields.label, mesh) });
@@ -304,20 +330,69 @@ fn valid_sets(doc: &Document, sets: &BTreeMap<String, Vec<SelectionItem>>) -> BT
 /// Writes a sibling temporary file, reopens and verifies it, then replaces `path` atomically. The
 /// old file survives any failure.
 pub fn save(doc: &Document, path: &Path) -> Result<SaveReport, StoreError> {
+    write(doc, path, true)
+}
+
+/// Like [`save`], for a copy that must not cost much: of the new file only the digests are checked, so the
+/// scene is not in memory a second time.
+pub fn save_copy(doc: &Document, path: &Path) -> Result<SaveReport, StoreError> {
+    write(doc, path, false)
+}
+
+fn write(doc: &Document, path: &Path, compare: bool) -> Result<SaveReport, StoreError> {
     container::refuse_open_database(path)?;
-    let mut w = Writer { doc, old: &doc.raw_objects, new: Objects::new(), warnings: Vec::new() };
+    let need = doc.bytes_to_save();
+    if let Some(left) = room_for(need).err() {
+        return Err(StoreError::CannotSave(format!(
+            "that takes about {} of memory, but only {} can be used now; close other programs and try again",
+            text(need),
+            text(left)
+        )));
+    }
+    let mut w = Writer { doc, old: &doc.raw_objects, new: Objects::new(), encoded: HashMap::new(), warnings: Vec::new() };
     let root = w.project()?;
-    let Writer { new, warnings, .. } = w;
+    let Writer { new, mut warnings, .. } = w;
     let objects = container::closure(&root, |d| Ok(new.get(d).or_else(|| doc.raw_objects.get(d)).cloned()))?;
+    drop(new);
+    let count = objects.len();
     let bytes = atomic::replace(path, |tmp| {
         container::write(tmp, &doc.id.to_string(), &root, &objects)?;
-        let back = load(tmp).map_err(|e| StoreError::CannotSave(format!("the new file did not pass its check: {e}")))?;
+        // The check needs the room.
+        drop(objects);
+        let failed = |e| StoreError::CannotSave(format!("the new file did not pass its check: {e}"));
+        let size = || Ok(std::fs::metadata(tmp).map_err(StoreError::io(tmp))?.len());
+        if !compare {
+            container::read(tmp).map_err(failed)?;
+            return size();
+        }
+        let back = match load(tmp) {
+            Ok(b) => b,
+            // Work must not be lost for want of memory. The digests of all records are still compared.
+            Err(StoreError::TooLarge(_)) => {
+                container::read(tmp).map_err(failed)?;
+                warnings
+                    .push("there was not enough memory to compare the geometry in the new file; only its digests were".into());
+                return size();
+            }
+            Err(e) => return Err(failed(e)),
+        };
         if let Some(what) = difference(doc, &back.document) {
             return Err(StoreError::CannotSave(format!("the new file did not pass its check: {what} came back different")));
         }
-        Ok(std::fs::metadata(tmp).map_err(StoreError::io(tmp))?.len())
+        size()
     })?;
-    Ok(SaveReport { root, objects: objects.len(), bytes, warnings })
+    Ok(SaveReport { root, objects: count, bytes, warnings })
+}
+
+/// How much there is instead when the memory is not enough for this.
+fn room_for(bytes: u64) -> Result<(), u64> {
+    if bytes < 64 << 20 {
+        return Ok(());
+    }
+    match Memory::now().map(Memory::to_spend) {
+        Some(left) if left < bytes => Err(left),
+        _ => Ok(()),
+    }
 }
 
 /// The first thing in which a file read back differs from what was to be saved.
@@ -335,13 +410,19 @@ fn difference(want: &Document, have: &Document) -> Option<String> {
     if a.len() != b.len() {
         return Some("the number of nodes".into());
     }
+    // Copies share their mesh. Every pair is compared once.
+    let mut equal: HashSet<(*const PolyMesh, *const PolyMesh)> = HashSet::new();
+    let mut same_mesh = |x: &Arc<PolyMesh>, y: &Arc<PolyMesh>| {
+        let pair = (Arc::as_ptr(x), Arc::as_ptr(y));
+        equal.contains(&pair) || (x == y && equal.insert(pair))
+    };
     for ((_, a), (_, b)) in a.into_iter().zip(b) {
         let node = |n: &Node| NodeRecord::new(n, None, None);
         if node(a) != node(b) {
             return Some(format!("the node '{}'", a.name));
         }
         let same = match (want.shape_of(a.id), have.shape_of(b.id)) {
-            (Some(x), Some(y)) => x.label == y.label && x.source == y.source && x.mesh == y.mesh,
+            (Some(x), Some(y)) => x.label == y.label && x.source == y.source && same_mesh(&x.mesh, &y.mesh),
             (None, None) => true,
             _ => false,
         };
@@ -357,6 +438,8 @@ struct Writer<'a> {
     /// Records of the file the document came from.
     old: &'a Objects,
     new: Objects,
+    /// The surface record and the attributes record of every mesh written so far.
+    encoded: HashMap<*const PolyMesh, (String, Option<String>)>,
     warnings: Vec<String>,
 }
 
@@ -505,11 +588,19 @@ impl Writer<'_> {
         {
             return Ok(s.part.clone());
         }
-        let surface = self.put(POLYGON, encode_polygon(&shape.mesh)?);
+        let (surface, attributes) = match self.encoded.get(&Arc::as_ptr(&shape.mesh)) {
+            Some(known) => known.clone(),
+            None => {
+                let surface = self.put(POLYGON, encode_polygon(&shape.mesh)?);
+                let attributes = encode_attributes(&shape.mesh, &surface)?.map(|data| self.put(ATTRIBUTES, data));
+                self.encoded.insert(Arc::as_ptr(&shape.mesh), (surface.clone(), attributes.clone()));
+                (surface, attributes)
+            }
+        };
         let mut m = fields.meta;
         let mut refs = m.remove("refs").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        if let Some(data) = encode_attributes(&shape.mesh, &surface)? {
-            refs.insert("attributes".into(), self.put(ATTRIBUTES, data).into());
+        if let Some(a) = attributes {
+            refs.insert("attributes".into(), a.into());
         }
         refs.insert("surface".into(), surface.into());
         m.insert("refs".into(), refs.into());

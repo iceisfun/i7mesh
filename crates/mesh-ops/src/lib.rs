@@ -30,7 +30,7 @@ pub use faces::{
     quadrangulate_faces, reverse_faces, triangulate_faces,
 };
 pub use primitives::{Primitive, PrimitiveKind, PrimitiveSource};
-pub use shape::{Mirror, cleanup, combine, mirror, separate, subdivide};
+pub use shape::{FACE_BYTES, Mirror, cleanup, combine, mirror, separate, subdivide, subdivided_faces};
 pub use vertices::{MergeTarget, bevel_vertices, delete_components, merge_to, merge_vertices, transform_vertices};
 
 use mesh_core::{ComponentId, EdgeId, FaceId, Support, VertexId};

@@ -1,19 +1,18 @@
 // A release build on Windows opens no console window when double-clicked. Pipes still work.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use mesh_app::{Args, ControlAddress, End, Headless, Settings, USAGE, run_window, serve};
+use mesh_app::{Args, ControlAddress, End, Headless, Settings, USAGE, run_window, serve, watch};
 use mesh_scene::CommandCall;
 use mesh_ui::Shell;
 use mesh_update::{Setup, Updater};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    if cfg!(all(windows, not(debug_assertions))) {
-        std::panic::set_hook(Box::new(|panic| report(&panic.to_string())));
-    }
     // Standard output belongs to the control protocol.
-    let args = match Args::parse(std::env::args().skip(1)) {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    let args = match Args::parse(given.iter().cloned()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("i7mesh: {e}\n{USAGE}");
@@ -26,18 +25,30 @@ fn main() -> ExitCode {
         println!("i7mesh {}", mesh_control::version());
     } else if args.commands {
         print!("{}", command_table());
-    } else if let Err(e) = run(&args) {
-        report(&e.to_string());
-        return ExitCode::FAILURE;
+    } else if args.headless {
+        // Whoever started it sees how it ends.
+        if let Err(e) = run(&args) {
+            eprintln!("i7mesh: {e}");
+            return ExitCode::FAILURE;
+        }
+    } else {
+        watch::open_log(args.profile.as_deref());
+        return watch::watch(&given).unwrap_or_else(|| in_window(&args));
     }
     ExitCode::SUCCESS
 }
 
-/// A Windows release build has no console, so a startup failure also goes to a file.
-fn report(message: &str) {
-    eprintln!("i7mesh: {message}");
-    if cfg!(windows) {
-        let _ = std::fs::write(std::env::temp_dir().join("i7mesh-error.log"), format!("{message}\n"));
+/// The process with the window.
+fn in_window(args: &Args) -> ExitCode {
+    watch::log_panics();
+    // While the stack of a panic is taken down, the interface writes the last recovery copy.
+    match std::panic::catch_unwind(AssertUnwindSafe(|| run(args))) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            watch::log(&e);
+            ExitCode::from(watch::STARTUP_FAILED)
+        }
+        Err(_) => ExitCode::from(watch::PANICKED),
     }
 }
 
@@ -92,7 +103,10 @@ fn run(args: &Args) -> Result<(), String> {
             eprintln!("i7mesh: {e}");
         }
         if let Some(n) = notice {
-            shell.notice(n);
+            shell.notice("Settings", n);
+        }
+        if let Some(why) = watch::message().filter(|m| !m.is_empty()) {
+            shell.notice("Unexpected end", why);
         }
         shell.offer_recovery();
         shell.check_updates_at_start();
@@ -134,6 +148,7 @@ fn clean_up_updates(setup: &Setup) {
 fn restart(setup: &Setup, args: &Args, file: Option<PathBuf>) -> Result<(), String> {
     let mut next = std::process::Command::new(&setup.program);
     next.args(&args.options);
+    watch::hand_on(&mut next);
     if let Some(f) = file {
         // Never taken for an option.
         next.arg(std::path::absolute(&f).unwrap_or(f));

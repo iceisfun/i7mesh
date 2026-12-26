@@ -88,11 +88,16 @@ pub struct PolyMesh {
     edge_index: Arc<HashMap<[VertexId; 2], EdgeId>>,
     marks: IdMarks,
     adjacency: OnceLock<Arc<Adjacency>>,
+    bounds: OnceLock<Aabb>,
 }
 
 impl PartialEq for PolyMesh {
     fn eq(&self, o: &Self) -> bool {
-        self.vertices == o.vertices && self.edges == o.edges && self.faces == o.faces && self.marks == o.marks
+        /// Copies that still share an array need not be compared.
+        fn same<T: PartialEq>(a: &Arc<Vec<T>>, b: &Arc<Vec<T>>) -> bool {
+            Arc::ptr_eq(a, b) || a == b
+        }
+        self.marks == o.marks && same(&self.vertices, &o.vertices) && same(&self.edges, &o.edges) && same(&self.faces, &o.faces)
     }
 }
 
@@ -158,6 +163,7 @@ impl PolyMesh {
             edge_index: Arc::new(edge_index),
             marks,
             adjacency: OnceLock::new(),
+            bounds: OnceLock::new(),
         };
         m.check()?;
         Ok(m)
@@ -216,8 +222,36 @@ impl PolyMesh {
         components.into_iter().try_for_each(|c| if self.contains(c) { Ok(()) } else { Err(TopoError::Missing(c)) })
     }
 
+    /// Cached until a vertex moves, comes or goes.
     pub fn bounds(&self) -> Aabb {
-        Aabb::from_points(self.vertices.iter().map(|v| v.position))
+        *self.bounds.get_or_init(|| Aabb::from_points(self.vertices.iter().map(|v| v.position)))
+    }
+
+    /// About how much memory the mesh takes, without what is derived from it.
+    pub fn bytes(&self) -> u64 {
+        self.bytes_beyond(&Self::default())
+    }
+
+    /// The same without the arrays that it shares with `other`.
+    pub fn bytes_beyond(&self, other: &Self) -> u64 {
+        // An entry of the index with its share of empty places; a face with the lists of its corners.
+        const INDEXED: usize = 48;
+        const FACE: usize = size_of::<Face>() + size_of::<Vec<Corner>>() + 32;
+        let mut n = 0;
+        if !Arc::ptr_eq(&self.vertices, &other.vertices) {
+            n += self.vertices.len() * size_of::<Vertex>();
+        }
+        if !Arc::ptr_eq(&self.edges, &other.edges) {
+            n += self.edges.len() * size_of::<Edge>();
+        }
+        if !Arc::ptr_eq(&self.edge_index, &other.edge_index) {
+            n += self.edge_index.len() * INDEXED;
+        }
+        if !Arc::ptr_eq(&self.faces, &other.faces) {
+            // Every corner starts one edge, and most edges have two.
+            n += self.faces.len() * FACE + self.edges.len() * 2 * size_of::<Corner>();
+        }
+        n as u64
     }
 
     /// Outer-loop positions of a face, in order.
@@ -255,6 +289,7 @@ impl PolyMesh {
 
     fn topology_changed(&mut self) {
         self.adjacency = OnceLock::new();
+        self.bounds = OnceLock::new();
     }
 
     pub fn add_vertex(&mut self, position: DVec3) -> VertexId {
@@ -268,11 +303,13 @@ impl PolyMesh {
     pub fn set_position(&mut self, id: VertexId, position: DVec3) -> Result<(), TopoError> {
         let i = lookup!(self.vertices, id).ok_or(TopoError::Missing(id.into()))?;
         Arc::make_mut(&mut self.vertices)[i].position = position;
+        self.bounds = OnceLock::new();
         Ok(())
     }
 
     /// Applies `m` to every vertex. A reflection also reverses every face, so the outside stays out.
     pub fn transform(&mut self, m: &DAffine3) {
+        self.bounds = OnceLock::new();
         for v in Arc::make_mut(&mut self.vertices) {
             v.position = m.transform_point3(v.position);
         }

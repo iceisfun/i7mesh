@@ -7,6 +7,7 @@
 
 pub mod bounds;
 pub mod ids;
+pub mod memory;
 pub mod ray;
 pub mod support;
 pub mod transform;

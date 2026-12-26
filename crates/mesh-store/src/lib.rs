@@ -18,7 +18,7 @@ pub use export::{ExportReport, ExportScope, ObjOptions, StlOptions, UpAxis, expo
 pub use import::{ImportedObject, ObjImport, ObjImportOptions, import_obj};
 pub use polygon::{decode_polygon, encode_polygon};
 pub use profile::Profile;
-pub use snapshot::{LoadReport, SaveReport, load, save};
+pub use snapshot::{LoadReport, SaveReport, load, save, save_copy};
 
 use mesh_core::Support;
 use mesh_scene::SceneError;
@@ -65,6 +65,9 @@ pub enum StoreError {
     /// Digest, length, reference or structure does not hold. Names the record.
     #[error("damaged record {record}: {problem}")]
     Damaged { record: String, problem: String },
+    /// Opening it would take more memory than there is.
+    #[error("{0}")]
+    TooLarge(String),
     #[error(transparent)]
     Topology(#[from] TopoError),
     #[error(transparent)]

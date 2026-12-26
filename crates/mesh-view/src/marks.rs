@@ -3,7 +3,7 @@
 
 use crate::render::{LineInstance, f32x3, rgba8};
 use crate::{FrameInput, GridSettings, Palette, View, text};
-use mesh_core::{DVec2, DVec3, NodeId};
+use mesh_core::{Aabb, DVec2, DVec3, NodeId};
 
 fn axis_color(p: &Palette, d: DVec3) -> [f32; 4] {
     if d == DVec3::X {
@@ -223,6 +223,13 @@ pub(crate) fn datum(input: &FrameInput<'_>, node: NodeId, color: Option<[f32; 4]
     }
     let c = rgba8(color.unwrap_or([0.9, 0.92, 0.95, 1.0]));
     out.push(LineInstance { a: f32x3(at - eye), width: 6.0, b: f32x3(at - eye), color: c });
+}
+
+/// The edges of a box, for an object that cannot be drawn itself.
+pub(crate) fn box_lines(b: &Aabb, color: [u8; 4]) -> Vec<LineInstance> {
+    let c = b.corners().map(f32x3);
+    let ends = (0..8usize).flat_map(|i| [1, 2, 4].map(|bit| (i, i | bit))).filter(|(i, j)| i != j);
+    ends.map(|(i, j)| LineInstance { a: c[i], width: 1.2, b: c[j], color }).collect()
 }
 
 /// Middle of the axes in the corner, from the left and the bottom edge.

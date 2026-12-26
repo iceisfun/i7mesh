@@ -1,7 +1,7 @@
 //! Ray queries against one mesh: a bounding-volume tree over the display triangles, in shape space
 //! and shared by every occurrence of the shape.
 
-use mesh_core::{Aabb, DVec3};
+use mesh_core::{Aabb, DVec3, EdgeId, VertexId};
 use mesh_topology::{PolyMesh, triangulate_face};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,6 +33,10 @@ pub(crate) struct MeshIndex {
     nodes: Vec<Node>,
     /// Of the vertices, so it covers loose edges as well.
     pub bounds: Aabb,
+    /// Places in the mesh of what no triangle leads to: components without a face, and those of faces that
+    /// have no triangles or have holes.
+    loose_vertices: Vec<u32>,
+    loose_edges: Vec<u32>,
 }
 
 impl MeshIndex {
@@ -48,7 +52,19 @@ impl MeshIndex {
             let pad = bounds.radius() * 1e-9 + f64::MIN_POSITIVE;
             split(&mut tris, 0, &mut nodes, pad);
         }
-        MeshIndex { tris, nodes, bounds }
+        let (mut vertices, mut edges) = (vec![false; mesh.vertices().len()], vec![false; mesh.edges().len()]);
+        let mut last = u32::MAX;
+        for face in tris.iter().map(|t| t.face) {
+            // Often two of one face in a row.
+            if std::mem::replace(&mut last, face) != face {
+                for c in mesh.faces()[face as usize].outer() {
+                    vertex_place(mesh, c.vertex).into_iter().for_each(|i| vertices[i as usize] = true);
+                    edge_place(mesh, c.edge).into_iter().for_each(|i| edges[i as usize] = true);
+                }
+            }
+        }
+        let loose = |met: Vec<bool>| (0u32..).zip(met).filter(|(_, met)| !met).map(|(i, _)| i).collect();
+        MeshIndex { tris, nodes, bounds, loose_vertices: loose(vertices), loose_edges: loose(edges) }
     }
 
     /// The index of a mesh, from a per-thread cache. Meshes are immutable while shared and the cache
@@ -66,6 +82,31 @@ impl MeshIndex {
             cache.insert(key, (Arc::downgrade(mesh), index.clone()));
             index
         })
+    }
+
+    /// Places of the vertices, or of the edges, that may lie where `wanted` holds for the box around them; in the
+    /// order of the mesh.
+    pub fn near(&self, mesh: &PolyMesh, edges: bool, wanted: impl Fn(&Aabb) -> bool) -> Vec<u32> {
+        let mut out = if edges { self.loose_edges.clone() } else { self.loose_vertices.clone() };
+        let mut stack = if self.nodes.is_empty() { Vec::new() } else { vec![0usize] };
+        while let Some(i) = stack.pop() {
+            let n = &self.nodes[i];
+            if !wanted(&Aabb { min: n.min, max: n.max }) {
+                continue;
+            }
+            if n.count == 0 {
+                stack.push(n.right as usize);
+                stack.push(i + 1);
+                continue;
+            }
+            for t in &self.tris[n.start as usize..(n.start + n.count) as usize] {
+                let corners = mesh.faces()[t.face as usize].outer().iter();
+                out.extend(corners.filter_map(|c| if edges { edge_place(mesh, c.edge) } else { vertex_place(mesh, c.vertex) }));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Calls `hit` with the parameter `t` in `0..=limit` and the triangle for everything the line
@@ -97,6 +138,14 @@ impl MeshIndex {
             }
         }
     }
+}
+
+fn vertex_place(mesh: &PolyMesh, id: VertexId) -> Option<u32> {
+    mesh.vertices().binary_search_by_key(&id, |v| v.id).ok().map(|i| i as u32)
+}
+
+fn edge_place(mesh: &PolyMesh, id: EdgeId) -> Option<u32> {
+    mesh.edges().binary_search_by_key(&id, |e| e.id).ok().map(|i| i as u32)
 }
 
 fn split(tris: &mut [Tri], start: usize, nodes: &mut Vec<Node>, pad: f64) {

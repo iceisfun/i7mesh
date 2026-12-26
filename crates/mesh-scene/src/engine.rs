@@ -3,8 +3,9 @@ use crate::{
     Availability, CommandCall, CommandError, CommandOutcome, CommandSpec, Document, Needs, OptionStore, Params, SceneError,
     Selection,
 };
+use mesh_core::memory::Memory;
 use mesh_core::{DAffine3, NodeId};
-use mesh_ops::OpError;
+use mesh_ops::{Diagnostic, OpError};
 use mesh_topology::TopoError;
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -39,6 +40,8 @@ struct UndoEntry {
     label: String,
     before: DocState,
     after: DocState,
+    /// Memory for the meshes that this step made.
+    bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,8 @@ pub struct Engine {
     pristine: Document,
     /// Saved option-box settings, for all scopes.
     pub options: OptionStore,
+    /// Asks how much memory there is. Tests put their own answer here.
+    pub memory: fn() -> Option<Memory>,
     revision: u64,
     table: BTreeMap<&'static str, DocCommand>,
 }
@@ -144,6 +149,7 @@ impl Engine {
             last_repeatable: None,
             saved: None,
             options: OptionStore::default(),
+            memory: Memory::now,
             revision: 1,
             table: commands::all().map(|c| (c.spec.id, *c)).collect(),
         }
@@ -180,9 +186,9 @@ impl Engine {
     /// `on_disk` marks the content as already saved (after opening a file).
     pub fn load_document(&mut self, doc: Document, on_disk: bool) {
         let options = std::mem::take(&mut self.options);
-        let revision = self.revision + 1;
+        let (memory, revision) = (self.memory, self.revision + 1);
         let saved = on_disk.then(|| doc.clone());
-        *self = Engine { options, revision, saved, ..Engine::new(doc) };
+        *self = Engine { options, memory, revision, saved, ..Engine::new(doc) };
     }
 
     /// Like [`Engine::load_document`], for content that is in no file yet: it counts as changed.
@@ -304,9 +310,9 @@ impl Engine {
             start.selection = t.resolve(&start.doc)?;
         }
         let targeted = call.targets.is_some().then(|| start.selection.clone());
-        let (mut after, outcome) = evaluate(cmd, params, start)?;
+        let (mut after, mut outcome) = evaluate(cmd, params, start, self.memory)?;
         self.restore_selection(targeted, &mut after);
-        self.publish(cmd, after, outcome.message.clone());
+        outcome.notes.extend(self.publish(cmd, after, outcome.message.clone()));
         if cmd.spec.repeatable {
             self.last_repeatable = Some(CommandCall { command: call.command.clone(), params: params.0.clone(), targets: None });
         }
@@ -335,12 +341,12 @@ impl Engine {
         self.revision += 1;
         push_limited(&mut self.selection_back, before.selection.clone(), SELECTION_HISTORY_LIMIT);
         self.selection_forward.clear();
-        self.state = after.clone();
+        self.state = after;
+        let mut notes = Vec::new();
         if changed {
-            push_limited(&mut self.undo, UndoEntry { label: label.clone(), before, after }, UNDO_LIMIT);
-            self.redo.clear();
+            notes.extend(self.remember(label.clone(), before));
         }
-        Ok(CommandOutcome { created, changed, ..CommandOutcome::message(label) })
+        Ok(CommandOutcome { created, changed, notes, ..CommandOutcome::message(label) })
     }
 
     /// Working on explicit targets is not selecting them: unless the command chose a selection of
@@ -354,7 +360,36 @@ impl Engine {
         }
     }
 
-    fn publish(&mut self, cmd: &DocCommand, after: DocState, label: String) {
+    /// Makes the change that led from `before` to the present state one step of the history. Meshes are large, so
+    /// the oldest steps go when the history takes too much of the memory. Returns what to say about that.
+    fn remember(&mut self, label: String, before: DocState) -> Option<Diagnostic> {
+        let bytes = self.state.doc.mesh_bytes_beyond(&before.doc);
+        self.redo.clear();
+        push_limited(&mut self.undo, UndoEntry { label, before, after: self.state.clone(), bytes }, UNDO_LIMIT);
+        if bytes < 1 << 20 {
+            return None;
+        }
+        let memory = (self.memory)()?;
+        let held: u64 = self.undo.iter().map(|e| e.bytes).sum();
+        // Memory that others need, or that is nearly used up, counts more than a long history.
+        let mut over = held
+            .saturating_sub(memory.total / 4)
+            .max((memory.total / 8 + self.state.doc.bytes_to_save()).saturating_sub(memory.free));
+        let mut gone = 0;
+        while over > 0 && gone + 1 < self.undo.len() {
+            over = over.saturating_sub(self.undo[gone].bytes);
+            gone += 1;
+        }
+        // Without a gain nothing is given up.
+        if self.undo[..gone].iter().all(|e| e.bytes == 0) {
+            return None;
+        }
+        self.undo.drain(..gone);
+        let steps = if gone == 1 { "The oldest undo step was" } else { "The oldest undo steps were" };
+        Some(Diagnostic::warning(format!("{steps} dropped to free memory ({gone})"), Vec::new()))
+    }
+
+    fn publish(&mut self, cmd: &DocCommand, after: DocState, label: String) -> Option<Diagnostic> {
         if after.selection != self.state.selection {
             push_limited(&mut self.selection_back, self.state.selection.clone(), SELECTION_HISTORY_LIMIT);
             self.selection_forward.clear();
@@ -363,10 +398,9 @@ impl Engine {
         if !self.state.doc.same_as(&before.doc) {
             debug_assert!(!matches!(cmd.action, Action::Select(_)), "{} changed the document", cmd.spec.id);
             let label = if label.is_empty() { cmd.spec.label.to_owned() } else { label };
-            let entry = UndoEntry { label, before, after: self.state.clone() };
-            push_limited(&mut self.undo, entry, UNDO_LIMIT);
-            self.redo.clear();
+            return self.remember(label, before);
         }
+        None
     }
 
     // Interactive edits.
@@ -397,7 +431,7 @@ impl Engine {
     fn preview(&self, kind: SessionKind, call: &CommandCall, base: &DocState) -> Result<Preview, CommandError> {
         let cmd = self.lookup(&call.command)?;
         let params = self.resolve(&cmd.spec, call)?;
-        let (after, outcome) = evaluate(&cmd, &params, base.clone())?;
+        let (after, outcome) = evaluate(&cmd, &params, base.clone(), self.memory)?;
         let mut shown = after.clone();
         if kind == SessionKind::Draft {
             shown.selection = self.state.selection.clone();
@@ -423,11 +457,11 @@ impl Engine {
     pub fn commit_session(&mut self) -> Result<CommandOutcome, CommandError> {
         let s = self.session.take().ok_or_else(no_session)?;
         match s.preview {
-            Ok(Preview { mut after, outcome, .. }) => {
+            Ok(Preview { mut after, mut outcome, .. }) => {
                 let cmd = self.lookup(&s.call.command)?;
                 let params = self.resolve(&cmd.spec, &s.call)?;
                 self.restore_selection(s.call.targets.is_some().then_some(s.base.selection), &mut after);
-                self.publish(&cmd, after, outcome.message.clone());
+                outcome.notes.extend(self.publish(&cmd, after, outcome.message.clone()));
                 // What was pulled by hand is not repeated: after Extrude and a drag, Repeat Last extrudes
                 // again and leaves the new faces where they are made.
                 if cmd.spec.repeatable && s.kind != SessionKind::Drag {
@@ -487,6 +521,11 @@ impl Engine {
     }
 
     /// Oldest first, undone entries at the end.
+    /// Name of the last step that can be undone, and the memory that its meshes took.
+    pub fn last_step(&self) -> Option<(&str, u64)> {
+        self.undo.last().map(|e| (e.label.as_str(), e.bytes))
+    }
+
     pub fn history(&self) -> Vec<HistoryEntry> {
         let entry = |e: &UndoEntry, applied| HistoryEntry { label: e.label.clone(), applied };
         self.undo.iter().map(|e| entry(e, true)).chain(self.redo.iter().rev().map(|e| entry(e, false))).collect()
@@ -535,7 +574,12 @@ fn push_limited<T>(list: &mut Vec<T>, item: T, limit: usize) {
 }
 
 /// Runs an edit or selection command on a private copy of the state.
-fn evaluate(cmd: &DocCommand, params: &Params, mut start: DocState) -> Result<(DocState, CommandOutcome), CommandError> {
+fn evaluate(
+    cmd: &DocCommand,
+    params: &Params,
+    mut start: DocState,
+    memory: fn() -> Option<Memory>,
+) -> Result<(DocState, CommandOutcome), CommandError> {
     if cmd.spec.needs == Needs::Nothing {
         // Whatever happened to the selection is no reason not to create something.
         start.selection.retain_valid(&start.doc);
@@ -546,6 +590,9 @@ fn evaluate(cmd: &DocCommand, params: &Params, mut start: DocState) -> Result<(D
     })?;
     if let Some(why) = cmd.spec.needs.missing(&start.selection, &start.doc) {
         return Err(CommandError::NeedsSelection(why));
+    }
+    if matches!(cmd.action, Action::Edit(_)) {
+        crate::budget::check(cmd.spec.id, params, &start, memory)?;
     }
     let mut next = start.clone();
     let mut outcome = match cmd.action {

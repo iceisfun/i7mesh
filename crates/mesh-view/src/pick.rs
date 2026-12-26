@@ -83,6 +83,11 @@ impl Occurrence {
         self.index.bounds.transformed(&self.world)
     }
 
+    /// Places in the mesh of the vertices, or of the edges, that may be within `reach` points of a screen point.
+    pub fn near(&self, scene: &Scene<'_>, edges: bool, pos: DVec2, reach: f64) -> Vec<u32> {
+        self.index.near(&self.mesh, edges, |b| scene.may_touch(&b.transformed(&self.world), pos, pos, reach))
+    }
+
     /// Whether every face that uses the component is turned away from the viewer.
     fn turned_away(&self, scene: &Scene<'_>, c: ComponentId) -> bool {
         let adjacency = self.mesh.adjacency();
@@ -264,14 +269,14 @@ fn near_components(scene: &Scene<'_>, o: &Occurrence, kind: ComponentKind, toler
         }
     };
     if kind == ComponentKind::Vertex {
-        for v in o.mesh.vertices() {
+        for v in o.near(scene, false, pos, tolerance).into_iter().map(|i| &o.mesh.vertices()[i as usize]) {
             let p = o.world.transform_point3(v.position);
             if let Some(s) = scene.eye.project(p) {
                 add(v.id.into(), p, s.depth, s.pos.distance(pos));
             }
         }
     } else {
-        for e in o.mesh.edges() {
+        for e in o.near(scene, true, pos, tolerance).into_iter().map(|i| &o.mesh.edges()[i as usize]) {
             if let Some(s) = scene.eye.segment(o.position(e.v[0]), o.position(e.v[1])) {
                 let (at, offset) = s.nearest(pos);
                 if offset <= tolerance {
@@ -388,6 +393,31 @@ mod tests {
         assert!(pick(SelectMode::Vertex, false, Some(&[far])).is_empty());
         assert!(matches!(pick(SelectMode::Edge, false, None)[0].item.component, Some(ComponentId::Edge(_))));
         assert_eq!(pick(SelectMode::Face, false, None).len(), 1);
+    }
+
+    #[test]
+    fn the_index_leaves_out_nothing_that_is_near() {
+        let (mut e, ..) = scene();
+        e.run(&CommandCall::new("create.torus").with("position", json!([0.03, 0.01, 0]))).unwrap();
+        let mut c = Camera::new(ViewPreset::Perspective);
+        c.frame(&e.document().scene_bounds(), 1.0);
+        let v = View::new(c, DVec2::new(400.0, 400.0), 1.0);
+        let scene = Scene::new(&v, e.document(), &PickFilter::new(SelectMode::Vertex));
+        let mut found = 0;
+        for i in 0..400 {
+            let pos = DVec2::new(f64::from(i % 20), f64::from(i / 20)) * 20.0;
+            for o in &scene.occurrences {
+                let near = |p| scene.eye.project(p).is_some_and(|s| s.pos.distance(pos) <= 8.0);
+                let vertices = (0u32..).zip(o.mesh.vertices()).filter(|(_, v)| near(o.position(v.id))).map(|(i, _)| i);
+                let quick = o.near(&scene, false, pos, 8.0);
+                assert!(vertices.inspect(|_| found += 1).all(|i| quick.contains(&i)));
+                let segment = |e: &mesh_topology::Edge| scene.eye.segment(o.position(e.v[0]), o.position(e.v[1])).unwrap();
+                let edges = (0u32..).zip(o.mesh.edges()).filter(|(_, e)| segment(e).nearest(pos).1 <= 8.0).map(|(i, _)| i);
+                let quick = o.near(&scene, true, pos, 8.0);
+                assert!(edges.inspect(|_| found += 1).all(|i| quick.contains(&i)));
+            }
+        }
+        assert!(found > 500, "{found}");
     }
 
     #[test]

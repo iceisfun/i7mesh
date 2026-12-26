@@ -64,7 +64,7 @@ state of an update), `buttons.rs`,
 
 The code has the details; this is the map. All of these exist and compile.
 
-**mesh-core** `VertexId EdgeId FaceId CornerId` (`u64`, never reused inside a shape), `NodeId ShapeId
+**mesh-core** `memory::Memory`, `VertexId EdgeId FaceId CornerId` (`u64`, never reused inside a shape), `NodeId ShapeId
 DocumentId` (UUID), `ComponentId`, `ComponentKind`, `Aabb`, `Ray`, `Axis`, `Transform`, `Support`,
 `units::{LengthUnit, ValueEdit, parse_length, parse_angle_deg, format_number}`; glam's `f64` types.
 
@@ -97,14 +97,14 @@ impl Engine {
 }
 ```
 
-**mesh-store** `load(path) -> LoadReport`, `save(&Document, path) -> SaveReport`, `export_obj`, `export_stl`,
+**mesh-store** `load(path) -> LoadReport`, `save(&Document, path) -> SaveReport`, `save_copy`, `export_obj`, `export_stl`,
 `encode_polygon`, `decode_polygon`, `object_digest`, `Profile`; `support(Feature)`.
 
 **mesh-view** `Camera`, `View` (all screen and world conversions), `ViewportRenderer::render(device, queue,
 &ViewTarget, &FrameInput)`, `pick_at`, `pick_rect`, `OverlayPrim`, `Gizmo::{hit_test, handle_anchor, geometry,
 begin_drag}`, `Drag::update`; `support(Feature)`. No egui widgets.
 
-**mesh-ui** `Shell::{dispatch, availability, ui, take_requests, profile, apply_profile, enable_recovery, end_recovery,
+**mesh-ui** `Shell::{dispatch, availability, ui, take_requests, profile, apply_profile, enable_recovery, end_recovery, rescue,
 locate, *_dto}`,
 `merge_profile`, `widgets::all`.
 
@@ -352,6 +352,35 @@ that tests start never look for updates. To try packages with the updater:
 - **Recovery copies** are in `recovery` beside the profile, one set of files per running program with a lock, so
   two programs do not take each other's work. Saving, or a proper end, removes them. Recovered work counts as
   unsaved, and saving it over a file that changed since asks first. The copy stays until then.
+  A copy is due after `autosave_minutes`, at once after an edit that made more than 128 MB of geometry, and soon when
+  memory is short. A large scene is copied less often. Only the digests in the copy are checked, so writing it does
+  not take much memory.
+- **The window belongs to a second process** (`mesh-app/src/watch.rs`). The first one only waits for it. Without memory
+  or stack, or after an error in a graphics driver, a program ends on the spot and can tell nobody; the first process
+  then writes the reason to `i7mesh-error.log` (`%TEMP%` on Windows, else beside the profile), starts the program again
+  with a message, and the recovery copy is offered. A program that fails within 20 seconds is not started again; on
+  Windows a message box says so. A panic and a lost graphics device are noticed by the program itself, which writes one
+  last copy first. After the second loss it draws in software. On Unix the second process saves a copy and ends when
+  the first one is gone. `--headless` has no second process. `I7MESH_TEST_FAIL=panic:30` (also `abort`, `memory`,
+  `stack`, `graphics`) fails on purpose after 30 seconds.
+- **Memory is asked for before it is used.** Rust ends a program that gets none, without a panic. `budget.rs` in
+  mesh-scene estimates what a command will need (about 1500 bytes for a face) and refuses it with the numbers when that
+  is more than the system can give now (`mesh_core::memory`), less a reserve and what saving the scene takes. There is
+  no fixed limit on the size of a scene apart from the 500 million faces of one smoothing, where 32-bit numbers end.
+  The estimate can be wrong and other programs can take the memory in between, so this makes such an end rare, not
+  impossible. The oldest undo steps go when they hold more than a quarter of the memory, or when it runs short; a note
+  says so.
+- **Copies share their mesh** until one of them is edited: in memory, in the file, after loading, and on the graphics
+  device. An edit of several copies with the same components is computed once and they go on sharing.
+- **What is drawn follows the screen, not the mesh** (`mesh-view/src/upload.rs`). Copies in one place are drawn once. Of
+  dense wires and points only as many are drawn as it takes to cover the object, as a tint through which its shape
+  shows. A surface with triangles smaller than a pixel is drawn from a coarser level, made by joining the vertices in
+  one cell of a grid. When a pane still has more triangles than the device draws in good time, the cells grow up to 8
+  pixels; from 3 on the pane says so. Drawing goes to the device in pieces, because Windows takes the device away from
+  a program when one piece runs for two seconds.
+- **Buffers for a scene are made by `upload` in mesh-view and nothing else.** wgpu ends the program when a buffer is too
+  large or there is no room and nobody asks. What does not fit is shown as a box, and the pane says so. The limit
+  for one buffer is that of the device, not the 256 MB that wgpu starts from.
 - **MCP tools refuse to drop unsaved work** of the private copy without `discard: true`. Leaving an attached
   program never ends it. The copy in use ends only when the one from `launch` or `attach` answers; when that
   fails, the tool error has the reason and nothing has changed. `close_app` goes back to the settings the server

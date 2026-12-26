@@ -383,8 +383,8 @@ impl Shell {
     }
 
     /// Says something in a window that has to be closed.
-    pub fn notice(&mut self, text: impl Into<String>) {
-        self.dialog = Some(Dialog::Notice { text: text.into() });
+    pub fn notice(&mut self, heading: &'static str, text: impl Into<String>) {
+        self.dialog = Some(Dialog::Notice { heading, text: text.into() });
     }
 
     /// The file to begin with when none is named, if that is what the person prefers.

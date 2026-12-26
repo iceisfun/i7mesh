@@ -30,7 +30,7 @@ and unpack it into a folder of its own that you can write to:
 | Linux, x64, glibc 2.39 or newer (such as Ubuntu 24.04), with a Vulkan driver | `i7mesh-<version>-linux-x64.tar.gz`, then start `i7mesh` |
 
 `SHA256SUMS` in the release has the checksums. The programs are not signed, so Windows may ask before the first
-start. If the program does not start there, see `%TEMP%\i7mesh-error.log`.
+start. If the program does not start there or ends unexpectedly, see `%TEMP%\i7mesh-error.log`.
 
 **Updates.** A released i7mesh looks for a newer release when its window starts and shows a button at the top right if
 there is one. It installs nothing by itself: Help > Check for Updates downloads the release when you say so, compares
@@ -51,7 +51,8 @@ cargo run --bin i7mesh -- part.i7mesh    # with a file
 
 Settings (preferences, options, keys, shelves, recent files, window size) are kept in
 `~/.config/i7mesh/profile.json`, or with `--profile PATH` elsewhere; `--profile none` keeps nothing. Copies of
-unsaved work go to the folder `recovery` beside it; after a crash the next start offers them.
+unsaved work go to the folder `recovery` beside it. After a crash the program starts again and offers them, and the
+reason is in `i7mesh-error.log` (`%TEMP%` on Windows, elsewhere beside the settings).
 `i7mesh --help` lists all options.
 
 First steps:

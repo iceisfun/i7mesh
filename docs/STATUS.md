@@ -27,7 +27,7 @@ From an empty target directory, on Linux with the software renderer:
 | | |
 |---|---|
 | `cargo build` | no warnings |
-| `cargo test --workspace` | 606 passed, 0 failed, 3 ignored |
+| `cargo test --workspace` | 621 passed, 0 failed, 3 ignored |
 | `cargo clippy --workspace --all-targets` | no warnings |
 | `cargo fmt --all --check` | clean |
 | `scripts/package-windows.sh` | builds; under Wine the program drilled a box and ran a newly bound key |
@@ -61,7 +61,8 @@ a real Windows (also how it and virus scanners treat an update), the release wor
 | Keys | Hotkey Editor for every command: search, find by pressing, several keys each, press, tap or hold, conflict check, reset, files to pass on |
 | Preferences | Interface size, three themes, colors, grid, mouse and wheel, handles, snapping, selection, units, start, export; they apply at once |
 | Help | Updates from the releases on GitHub with a check at the start that can be turned off, version, keys, documentation, reporting an issue |
-| Recovery | Copies of unsaved work every few minutes, offered after a crash |
+| Recovery | Copies of unsaved work every minute, offered after a crash; the program starts again by itself and says why |
+| Large scenes | Edits that would not fit in memory are refused with the numbers; copies share their mesh; dense objects are drawn as finely as the screen shows |
 | Selection | Object, vertex, edge, face; click, marquee, loop, ring, rows of faces and vertices, the part between two of them, shell, path, border, rim of a hole, perimeter, similar, grow, shrink (also along a loop), convert; saved sets; its own back and forward history |
 | Transforms | Move, rotate and scale handles; snapping to grid, edge, vertex and steps; pivot editing; channel box with units, sums, relative values and scrubbing |
 | Create | Box, plane, sphere, icosphere, cylinder, cone, torus, pipe, disc, datum; the inputs stay editable until the mesh is edited |

@@ -1,20 +1,22 @@
-use crate::wgpu::{self, util::DeviceExt};
-use crate::{
-    DisplaySettings, GridSettings, OverlayPrim, Palette, Projection, Shading, SmoothPreview, View, ViewTarget, marks, normals,
-};
+use crate::upload::{Buffer, GpuMesh, snorm, upload};
+use crate::wgpu;
+use crate::{DisplaySettings, GridSettings, OverlayPrim, Palette, Projection, Shading, SmoothPreview, View, ViewTarget, marks};
 use bytemuck::{Pod, Zeroable};
+use mesh_core::memory::Memory;
 use mesh_core::{Aabb, ComponentId, DAffine3, DMat4, DVec3, NodeId};
 use mesh_scene::{Document, Material, Payload, SelectMode, Selection, SelectionItem};
 use mesh_topology::{PolyMesh, triangulate_face};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct TriVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    color: [u8; 4],
+pub(crate) struct TriVertex {
+    pub position: [f32; 3],
+    /// The last one is not used.
+    pub normal: [i16; 4],
+    pub color: [u8; 4],
 }
 
 /// A segment, or a point when both ends are equal. Width in points.
@@ -60,22 +62,11 @@ pub struct RenderStats {
     /// Objects shown as their cage although the smooth preview is on, because they cannot be
     /// subdivided or are too large for it.
     pub unsmoothed: usize,
-}
-
-struct Buffer {
-    buffer: wgpu::Buffer,
-    count: u32,
-}
-
-struct GpuMesh {
-    /// Keeps the address used as the cache key alive.
-    _mesh: Arc<PolyMesh>,
-    materials: Arc<Vec<Material>>,
-    triangles: Option<Buffer>,
-    edges: Option<Buffer>,
-    points: Option<Buffer>,
-    bounds: Aabb,
-    last_used: u64,
+    /// Objects shown as a box because the graphics device has no room for them.
+    pub boxed: usize,
+    /// Details of this many pixels may be missing, because the pane has more triangles than the device
+    /// draws at once in good time. Up to 1 that is not to be seen.
+    pub coarse: u32,
 }
 
 /// About how far apart the edges of a mesh are on screen, in points. Dense wires are drawn fainter,
@@ -105,6 +96,10 @@ struct Shown {
     /// The cage, or its smooth preview.
     surface: usize,
     world: DAffine3,
+    /// The length in the shape that is one pixel on screen, where the object is nearest.
+    pixel: f64,
+    /// Of the surface, see [`GpuMesh::level`].
+    level: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,9 +114,12 @@ enum Pipe {
 }
 
 enum Source {
-    Triangles(usize),
-    Edges(usize),
-    Points(usize),
+    /// A level of a mesh.
+    Triangles(usize, usize),
+    /// So many of its edges.
+    Edges(usize, u32),
+    /// So many of its points.
+    Points(usize, u32),
     Transient(Buffer),
 }
 
@@ -143,7 +141,13 @@ pub struct ViewportRenderer {
     meshes: HashMap<usize, GpuMesh>,
     previews: HashMap<usize, Preview>,
     frame: u64,
+    /// Triangles for one pane, beyond which it is drawn coarser.
+    most: usize,
 }
+
+/// Vertices that go to the device in one piece. Windows takes the device away from a program when a piece runs
+/// for two seconds; this is far below that, also on slow ones.
+const PIECE: u32 = 6_000_000;
 
 impl ViewportRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
@@ -171,7 +175,7 @@ impl ViewportRenderer {
             immediate_size: 0,
         });
         let make = |label, line: bool, write: bool, on_top: bool| {
-            let tri_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4];
+            let tri_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Unorm8x4];
             let line_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4];
             let buffer = if line {
                 wgpu::VertexBufferLayout {
@@ -218,6 +222,11 @@ impl ViewportRenderer {
                 cache: None,
             })
         };
+        let most = match device.adapter_info().device_type {
+            wgpu::DeviceType::DiscreteGpu => 12_000_000,
+            wgpu::DeviceType::Cpu => 1_500_000,
+            _ => 4_000_000,
+        };
         ViewportRenderer {
             opaque: make("opaque", false, true, false),
             glaze: make("glaze", false, false, false),
@@ -229,6 +238,7 @@ impl ViewportRenderer {
             meshes: HashMap::new(),
             previews: HashMap::new(),
             frame: 0,
+            most,
         }
     }
 
@@ -256,11 +266,12 @@ impl ViewportRenderer {
         for (_, node) in input.document.walk().into_iter().filter(|(_, n)| input.document.is_shown(n.id)) {
             let Some(mesh) = input.document.mesh_of(node.id) else { continue };
             let materials = &input.document.materials;
-            let cage = self.upload(device, mesh, materials);
+            let cage = self.keep(mesh, materials);
             let mut surface = cage;
             if input.display.smooth_preview != SmoothPreview::Off {
-                match self.preview(mesh) {
-                    Some(smooth) => surface = self.upload(device, &smooth, materials),
+                let smooth = self.preview(mesh).map(|smooth| self.keep(&smooth, materials));
+                match smooth.filter(|key| self.mesh(*key).has_surface(device)) {
+                    Some(key) => surface = key,
                     None => stats.unsmoothed += 1,
                 }
             }
@@ -269,8 +280,15 @@ impl ViewportRenderer {
             let bounds = self.meshes[&cage].bounds.transformed(&world);
             if in_view(input.view, &bounds) {
                 let depth = input.view.projector().depth(bounds.center());
-                shown.push(Shown { depth, node: node.id, cage, surface, world });
+                let near = bounds.corners().map(|c| input.view.units_per_point(c)).into_iter().fold(f64::INFINITY, f64::min);
+                let m = world.matrix3;
+                let scale = [m.x_axis, m.y_axis, m.z_axis].map(DVec3::length).into_iter().fold(f64::MIN_POSITIVE, f64::max);
+                let pixel = near / input.view.pixels_per_point / scale;
+                shown.push(Shown { depth, node: node.id, cage, surface, world, pixel, level: 0 });
             }
+        }
+        if solid {
+            stats.coarse = self.coarsen(device, &mut shown);
         }
         if xray {
             // Blended surfaces do not write depth: far ones first.
@@ -282,15 +300,27 @@ impl ViewportRenderer {
         if backdrop {
             b.grid(device);
         }
-        for Shown { surface: key, world, .. } in &shown {
+        // Copies in one place are common: a duplicate starts there. One of them hides the others.
+        let mut drawn = HashSet::new();
+        for Shown { surface: key, world, level, .. } in &shown {
             stats.objects += 1;
-            if solid && let Some(t) = &self.meshes[key].triangles {
-                stats.triangles += t.count as usize / 3;
+            if !solid || (!xray && !drawn.insert((*key, bits(world), [0; 3]))) {
+                continue;
+            }
+            if !self.mesh(*key).has_surface(device) {
+                stats.boxed += 1;
+                let u = b.node_uniform(world, [0.0; 4], Bias::None, false);
+                b.push_lines(device, Pipe::Line, &marks::box_lines(&self.meshes[key].bounds, rgba8(p.active)), u);
+                continue;
+            }
+            let triangles = self.meshes[key].triangles(*level);
+            if triangles > 0 {
+                stats.triangles += triangles;
                 let u = b.node_uniform(world, [0.0; 4], Bias::None, true);
                 if xray {
                     b.uniforms[u as usize].extra[0] = XRAY_OPACITY;
                 }
-                b.push(if xray { Pipe::Glaze } else { Pipe::Opaque }, Source::Triangles(*key), u);
+                b.push(if xray { Pipe::Glaze } else { Pipe::Opaque }, Source::Triangles(*key, *level), u);
             }
         }
         if !backdrop {
@@ -298,6 +328,7 @@ impl ViewportRenderer {
         }
         // Lines after all surfaces, so that x-ray surfaces do not wash them out, and after the grid,
         // so that it does not cut them into dashes.
+        let mut wires = Vec::new();
         for Shown { node, cage, surface, world, .. } in &shown {
             let edited = component_mode && sel.objects().contains(node);
             let selected = lit.contains(node);
@@ -314,20 +345,38 @@ impl ViewportRenderer {
             };
             // Components always belong to the cage, so an edited object shows it over any preview.
             let key = if edited || input.display.smooth_preview != SmoothPreview::Smooth { cage } else { surface };
-            let gpu = &self.meshes[key];
-            if let (Some(color), true) = (wire, gpu.edges.is_some()) {
+            let mut new = |c: &[f32; 4]| drawn.insert((*key, bits(world), [c[0], c[1], c[2]].map(|v| v.to_bits() | 1)));
+            let edges = if wire.is_some() { self.mesh(*key).need_edges(device) } else { 0 };
+            if let Some(color) = wire.filter(|c| edges > 0 && new(c)) {
                 let u = b.node_uniform(world, [color[0], color[1], color[2], 1.0], Bias::Line, false);
-                let gap = edge_spacing(input.view, &gpu.bounds.transformed(world), gpu.edges.as_ref().map_or(0, |e| e.count));
+                let gap = edge_spacing(input.view, &self.meshes[key].bounds.transformed(world), edges);
                 let extra = &mut b.uniforms[u as usize].extra;
-                extra[0] = ((gap - 1.5) / 6.0).clamp(0.3, 1.0) as f32;
+                // Below half a point they are no lines any more but a tint, and the shape has to show through.
+                extra[0] = ((gap - 1.5) / 6.0).clamp(0.3, 1.0).min(gap.max(0.4) * 0.4) as f32;
                 if !component_mode && (hovered || selected) {
                     extra[1] = 0.8 * extra[0];
                 }
-                b.push(Pipe::Line, Source::Edges(*key), u);
+                // They cover everything long before they are this dense.
+                let enough = (f64::from(edges) * (gap * gap * 6.0).min(1.0)).ceil() as u32;
+                wires.push(b.commands.len());
+                b.push(Pipe::Line, Source::Edges(*key, enough), u);
             }
-            if sel.mode == SelectMode::Vertex && edited && gpu.points.is_some() {
+            let points = if sel.mode == SelectMode::Vertex && edited { self.mesh(*key).need_points(device) } else { 0 };
+            if points > 0 {
                 let u = b.node_uniform(world, [p.vertex[0], p.vertex[1], p.vertex[2], 1.0], Bias::Point, false);
-                b.push(Pipe::Line, Source::Points(*key), u);
+                // They are 5 wide and cover everything as well.
+                let gap = edge_spacing(input.view, &self.meshes[key].bounds.transformed(world), points);
+                let enough = (f64::from(points) * (gap * gap / 2.0).min(1.0)).ceil() as u32;
+                wires.push(b.commands.len());
+                b.push(Pipe::Line, Source::Points(*key, enough), u);
+            }
+        }
+        // A line is two triangles.
+        let lines: f64 = wires.iter().map(|i| f64::from(b.commands[*i].some())).sum();
+        let part = self.most as f64 / 2.0 / lines.max(1.0);
+        for i in wires.into_iter().filter(|_| part < 1.0) {
+            if let Source::Edges(_, n) | Source::Points(_, n) = &mut b.commands[i].source {
+                *n = (f64::from(*n) * part).ceil() as u32;
             }
         }
         let mut datums = Vec::new();
@@ -371,45 +420,49 @@ impl ViewportRenderer {
         for (slot, u) in bytes.chunks_exact_mut(stride).zip(&b.uniforms) {
             slot[..size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(u));
         }
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("viewport uniforms"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        // Without it the pane keeps its last picture.
+        let Some(uniforms) = upload(device, &bytes, wgpu::BufferUsages::UNIFORM) else { return };
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport uniforms"),
             layout: &self.layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniforms,
+                    buffer: &uniforms.buffer,
                     offset: 0,
                     size: wgpu::BufferSize::new(size_of::<DrawUniform>() as u64),
                 }),
             }],
         });
         let [r, g, bl] = palette.background.map(f64::from);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
-        {
+        let mut parts = self.parts(&b.commands);
+        let last = parts.pop().unwrap_or_default();
+        let ends = parts.len();
+        for (i, part) in parts.into_iter().chain([last]).enumerate() {
+            // What was drawn has to last until the next piece goes on with it.
+            let store = if i < ends { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+            let (color, depth) = if i == 0 {
+                (wgpu::LoadOp::Clear(wgpu::Color { r, g, b: bl, a: 1.0 }), wgpu::LoadOp::Clear(0.0))
+            } else {
+                (wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+            };
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport") });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.msaa_view,
                     depth_slice: None,
-                    resolve_target: Some(&target.color_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b: bl, a: 1.0 }),
-                        store: wgpu::StoreOp::Discard,
-                    },
+                    resolve_target: (i == ends).then_some(&target.color_view),
+                    ops: wgpu::Operations { load: color, store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &target.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations { load: depth, store }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
-            for c in &b.commands {
+            for (c, range) in part {
                 pass.set_pipeline(match c.pipe {
                     Pipe::Opaque => &self.opaque,
                     Pipe::Glaze => &self.glaze,
@@ -417,22 +470,81 @@ impl ViewportRenderer {
                     Pipe::OverlayTriangle => &self.overlay_triangle,
                     Pipe::OverlayLine => &self.overlay_line,
                 });
-                let buffer = match &c.source {
-                    Source::Triangles(k) => self.meshes[k].triangles.as_ref(),
-                    Source::Edges(k) => self.meshes[k].edges.as_ref(),
-                    Source::Points(k) => self.meshes[k].points.as_ref(),
-                    Source::Transient(b) => Some(b),
-                };
-                let Some(buffer) = buffer else { continue };
                 pass.set_bind_group(0, &bind, &[c.uniform * self.uniform_stride]);
+                let Some((buffer, indices)) = self.buffers(&c.source) else { continue };
                 pass.set_vertex_buffer(0, buffer.buffer.slice(..));
-                match c.pipe {
-                    Pipe::Line | Pipe::OverlayLine => pass.draw(0..6, 0..buffer.count),
-                    _ => pass.draw(0..buffer.count, 0..1),
+                if let Some(i) = indices {
+                    pass.set_index_buffer(i.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(range, 0, 0..1);
+                } else if c.is_line() {
+                    pass.draw(0..6, range);
+                } else {
+                    pass.draw(range, 0..1);
+                }
+            }
+            drop(pass);
+            queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// The commands in pieces that the device draws in good time, with what each draws of its lines or vertices.
+    fn parts<'b>(&self, commands: &'b [Command]) -> Vec<Vec<(&'b Command, Range<u32>)>> {
+        let mut parts = vec![Vec::new()];
+        let mut left = PIECE;
+        for c in commands {
+            let Some((buffer, indices)) = self.buffers(&c.source) else { continue };
+            let end = if c.some() > 0 { c.some() } else { indices.unwrap_or(buffer).count };
+            // Six vertices make a line.
+            let weight = if c.is_line() { 6 } else { 1 };
+            let mut from = 0;
+            while from < end {
+                // Whole triangles.
+                let n = (left / weight).next_multiple_of(3).min(end - from);
+                if let Some(p) = parts.last_mut() {
+                    p.push((c, from..from + n));
+                }
+                from += n;
+                left = left.saturating_sub(n * weight);
+                if left < 6 {
+                    parts.push(Vec::new());
+                    left = PIECE;
                 }
             }
         }
-        queue.submit([encoder.finish()]);
+        parts
+    }
+
+    /// Vertices or lines, and the indices if there are any.
+    fn buffers<'b>(&'b self, source: &'b Source) -> Option<(&'b Buffer, Option<&'b Buffer>)> {
+        match source {
+            Source::Triangles(k, level) => self.meshes[k].indices(*level).map(|(v, i)| (v, Some(i))),
+            Source::Edges(k, _) => Some((self.meshes[k].edges()?, None)),
+            Source::Points(k, _) => Some((self.meshes[k].points()?, None)),
+            Source::Transient(b) => Some((b, None)),
+        }
+    }
+
+    /// Chooses the level of every surface: as fine as the pixels, or as coarse as it takes to have the pane drawn
+    /// in good time. Returns the size of the details that may be missing, in pixels.
+    fn coarsen(&mut self, device: &wgpu::Device, shown: &mut [Shown]) -> u32 {
+        // Copies in one place are drawn once.
+        let mut seen = HashSet::new();
+        let first: Vec<bool> = shown.iter().map(|s| seen.insert((s.surface, bits(&s.world)))).collect();
+        let mut detail = 1;
+        loop {
+            let mut total = 0;
+            for (s, first) in shown.iter_mut().zip(&first) {
+                let gpu = self.mesh(s.surface);
+                if gpu.has_surface(device) {
+                    s.level = gpu.level(device, s.pixel * f64::from(detail));
+                    total += if *first { gpu.triangles(s.level) } else { 0 };
+                }
+            }
+            if total <= self.most || detail >= 8 {
+                return detail;
+            }
+            detail += 1;
+        }
     }
 
     /// The smooth surface of a cage, or `None` when it has none that can be shown.
@@ -447,7 +559,10 @@ impl ViewportRenderer {
                 50_001..=800_000 => 1,
                 _ => 0,
             };
-            let smooth = (levels > 0).then(|| mesh_ops::subdivide(cage, levels).ok()).flatten();
+            // Only what surely fits: this comes unasked with every edit.
+            let bytes = mesh_ops::subdivided_faces(cage, levels) as u64 * mesh_ops::FACE_BYTES;
+            let fits = bytes < 16 << 20 || Memory::now().is_none_or(|m| bytes < m.to_spend());
+            let smooth = (levels > 0 && fits).then(|| mesh_ops::subdivide(cage, levels).ok()).flatten();
             let smooth = smooth.map(|r| {
                 // The preview is round all over: subdivision has already rounded the hard edges.
                 let mut mesh = r.mesh;
@@ -461,62 +576,42 @@ impl ViewportRenderer {
         p.smooth.clone()
     }
 
-    fn upload(&mut self, device: &wgpu::Device, mesh: &Arc<PolyMesh>, materials: &Arc<Vec<Material>>) -> usize {
+    /// Remembers a mesh as used. What is needed of it goes to the device later.
+    fn keep(&mut self, mesh: &Arc<PolyMesh>, materials: &Arc<Vec<Material>>) -> usize {
         let key = Arc::as_ptr(mesh) as usize;
         let frame = self.frame;
-        if let Some(m) = self.meshes.get_mut(&key).filter(|m| m.materials == *materials) {
-            m.last_used = frame;
-            return key;
+        match self.meshes.get_mut(&key).filter(|m| m.materials == *materials) {
+            Some(m) => m.last_used = frame,
+            None => drop(self.meshes.insert(key, GpuMesh::new(mesh.clone(), materials.clone(), frame))),
         }
-        let at = |v| f32x3(mesh.position(v).unwrap_or(DVec3::ZERO));
-        let mut triangles = Vec::new();
-        let normals = normals::corner_normals(mesh);
-        let mut first = 0;
-        for f in mesh.faces() {
-            let slot = materials.iter().find(|m| m.slot == f.material).or(materials.first());
-            let c = slot.map_or([0.6; 3], |m| m.color);
-            let color = rgba8([c[0], c[1], c[2], 1.0]);
-            let corner = |i: usize| TriVertex { position: at(f.outer()[i].vertex), normal: normals[first + i], color };
-            triangles.extend(triangulate_face(mesh, f).into_iter().flatten().map(corner));
-            first += f.corners().count();
-        }
-        let white = [255; 4];
-        let edges: Vec<_> =
-            mesh.edges().iter().map(|e| LineInstance { a: at(e.v[0]), width: 1.2, b: at(e.v[1]), color: white }).collect();
-        let points: Vec<_> = mesh
-            .vertices()
-            .iter()
-            .map(|v| LineInstance { a: f32x3(v.position), width: 5.0, b: f32x3(v.position), color: white })
-            .collect();
-        let gpu = GpuMesh {
-            _mesh: mesh.clone(),
-            materials: materials.clone(),
-            triangles: upload(device, &triangles),
-            edges: upload(device, &edges),
-            points: upload(device, &points),
-            bounds: mesh.bounds(),
-            last_used: frame,
-        };
-        self.meshes.insert(key, gpu);
         key
+    }
+
+    fn mesh(&mut self, key: usize) -> &mut GpuMesh {
+        self.meshes.get_mut(&key).expect("every shown mesh was kept in this frame")
     }
 }
 
-fn upload<T: Pod>(device: &wgpu::Device, data: &[T]) -> Option<Buffer> {
-    (!data.is_empty()).then(|| Buffer {
-        buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::VERTEX,
-        }),
-        count: data.len() as u32,
-    })
+impl Command {
+    fn is_line(&self) -> bool {
+        matches!(self.pipe, Pipe::Line | Pipe::OverlayLine)
+    }
+
+    /// For a part of the edges or points of a mesh, how many.
+    fn some(&self) -> u32 {
+        if let Source::Edges(_, n) | Source::Points(_, n) = self.source { n } else { 0 }
+    }
+}
+
+/// A placement as something that can be looked up.
+fn bits(world: &DAffine3) -> [u64; 12] {
+    world.to_cols_array().map(f64::to_bits)
 }
 
 /// Flat-shaded triangles of one face in shape space.
 fn face_triangles(mesh: &PolyMesh, id: mesh_core::FaceId, color: [u8; 4], out: &mut Vec<TriVertex>) {
     let Some(f) = mesh.face(id) else { return };
-    let normal = f32x3(mesh.face_normal(f));
+    let normal = snorm(f32x3(mesh.face_normal(f)));
     let ring: Vec<[f32; 3]> = f.vertices().map(|v| f32x3(mesh.position(v).unwrap_or(DVec3::ZERO))).collect();
     for t in triangulate_face(mesh, f) {
         out.extend(t.map(|i| TriVertex { position: ring[i], normal, color }));
@@ -651,7 +746,7 @@ impl<'a> Batch<'a> {
     }
 
     fn push_lines(&mut self, device: &wgpu::Device, pipe: Pipe, lines: &[LineInstance], uniform: u32) {
-        if let Some(b) = upload(device, lines) {
+        if let Some(b) = upload(device, lines, wgpu::BufferUsages::VERTEX) {
             self.push(pipe, Source::Transient(b), uniform);
         }
     }
@@ -684,7 +779,7 @@ impl<'a> Batch<'a> {
                 }
             }
         }
-        if let Some(b) = upload(device, &triangles) {
+        if let Some(b) = upload(device, &triangles, wgpu::BufferUsages::VERTEX) {
             let u = self.node_uniform(&world, [0.0; 4], Bias::Face, false);
             self.push(Pipe::Glaze, Source::Transient(b), u);
         }
@@ -707,7 +802,7 @@ impl<'a> Batch<'a> {
             match *p {
                 OverlayPrim::Triangle { p, color } => {
                     self.push_lines(device, Pipe::OverlayLine, &std::mem::take(&mut lines), u);
-                    triangles.extend(p.map(|p| TriVertex { position: rel(p), normal: [0.0; 3], color: rgba8(color) }));
+                    triangles.extend(p.map(|p| TriVertex { position: rel(p), normal: [0; 4], color: rgba8(color) }));
                     continue;
                 }
                 OverlayPrim::Line { a, b, width, color } => {
@@ -717,11 +812,11 @@ impl<'a> Batch<'a> {
                     lines.push(LineInstance { a: rel(at), width: size, b: rel(at), color: rgba8(color) });
                 }
             }
-            if let Some(b) = upload(device, &std::mem::take(&mut triangles)) {
+            if let Some(b) = upload(device, &std::mem::take(&mut triangles), wgpu::BufferUsages::VERTEX) {
                 self.push(Pipe::OverlayTriangle, Source::Transient(b), u);
             }
         }
-        if let Some(b) = upload(device, &triangles) {
+        if let Some(b) = upload(device, &triangles, wgpu::BufferUsages::VERTEX) {
             self.push(Pipe::OverlayTriangle, Source::Transient(b), u);
         }
         self.push_lines(device, Pipe::OverlayLine, &lines, u);
@@ -738,12 +833,16 @@ mod tests {
 
     /// A device on the software rasteriser when there is one, so results do not depend on the GPU.
     fn device() -> (wgpu::Device, wgpu::Queue) {
+        device_with(wgpu::Limits::default())
+    }
+
+    fn device_with(required_limits: wgpu::Limits) -> (wgpu::Device, wgpu::Queue) {
         pollster::block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
             let mut adapters = instance.enumerate_adapters(wgpu::Backends::PRIMARY).await;
             adapters.sort_by_key(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
             let adapter = adapters.first().expect("a wgpu adapter; llvmpipe is enough");
-            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("a device")
+            adapter.request_device(&wgpu::DeviceDescriptor { required_limits, ..Default::default() }).await.expect("a device")
         })
     }
 
@@ -762,6 +861,23 @@ mod tests {
         fn run(&mut self, id: &str, params: serde_json::Value) {
             let call = CommandCall { params: params.as_object().unwrap().clone(), ..CommandCall::new(id) };
             self.engine.run(&call).unwrap();
+        }
+        /// One pane without anything but objects, and what was done for it.
+        fn picture(&mut self, display: DisplaySettings) -> (Vec<u8>, RenderStats) {
+            let view = View::new(Camera::new(ViewPreset::Front), DVec2::splat(200.0), 1.0);
+            let target = ViewTarget::new(&self.device, [200, 200]);
+            let input = FrameInput {
+                document: self.engine.document(),
+                selection: self.engine.selection(),
+                view: &view,
+                display: &DisplaySettings { show_grid: false, show_axis_lines: false, show_origin: false, ..display },
+                grid: &GridSettings { visible: false, ..Default::default() },
+                palette: &Palette::default(),
+                hover: None,
+                overlay: &[],
+            };
+            let stats = self.renderer.render(&self.device, &self.queue, &target, &input);
+            (read_rgba(&self.device, &self.queue, target.texture()).unwrap(), stats)
         }
         /// Pixel at a point of a 200 x 200 pane.
         fn shoot(
@@ -869,5 +985,80 @@ mod tests {
         let background = &data[..3];
         let covered = data.as_chunks::<4>().0.iter().filter(|p| &p[..3] != background).count();
         assert!((6000..30000).contains(&covered), "{covered} pixels");
+    }
+
+    /// How many pixels differ clearly.
+    fn different(a: &[u8], b: &[u8]) -> usize {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 40))
+            .count()
+    }
+
+    #[test]
+    fn copies_in_one_place_are_drawn_once() {
+        let mut r = Rig::new();
+        r.run("create.sphere", json!({"radius": 0.05}));
+        r.run("select.clear", json!({}));
+        let plain = DisplaySettings::default();
+        let (one, first) = r.picture(plain);
+        for _ in 0..5 {
+            r.run("select.set", json!({"items": {"nodes": ["Sphere1"]}}));
+            r.run("edit.duplicate", json!({}));
+        }
+        r.run("select.clear", json!({}));
+        let (six, stats) = r.picture(plain);
+        assert_eq!((stats.objects, stats.triangles, stats.draws), (6, first.triangles, first.draws));
+        assert!(one == six);
+        // Through x-ray surfaces one sees how many there are.
+        let xray = DisplaySettings { xray: true, ..plain };
+        assert_eq!(r.picture(xray).1.triangles, 6 * first.triangles);
+        assert_eq!(r.renderer.meshes.len(), 1);
+    }
+
+    #[test]
+    fn a_dense_scene_is_drawn_coarser_and_in_pieces() {
+        let mut r = Rig::new();
+        r.run("create.sphere", json!({"radius": 0.05, "segments": 400, "rings": 400}));
+        r.run("select.clear", json!({}));
+        for display in [DisplaySettings::default(), DisplaySettings { shading: Shading::Wireframe, ..Default::default() }] {
+            r.renderer.most = usize::MAX;
+            let (fine, all) = r.picture(display);
+            r.renderer.most = 30_000;
+            let (coarse, less) = r.picture(display);
+            if display.shading != Shading::Wireframe {
+                assert!(less.triangles < 60_000 && less.triangles * 3 < all.triangles, "{less:?} {all:?}");
+                assert!(less.coarse > 1 && all.coarse == 1);
+            }
+            // It looks the same.
+            let n = different(&fine, &coarse);
+            assert!(n < 200, "{n} pixels");
+        }
+        let key = *r.renderer.meshes.keys().next().unwrap();
+        let edges = |n| [Command { pipe: Pipe::Line, source: Source::Edges(key, n), uniform: 0 }];
+        assert_eq!(r.renderer.parts(&edges(100)).len(), 1);
+        let many = edges(2_500_000);
+        let parts = r.renderer.parts(&many);
+        assert_eq!(
+            parts.iter().map(|p| p.iter().map(|(_, r)| r.len()).sum()).collect::<Vec<usize>>(),
+            [1_000_002, 1_000_002, 499_996]
+        );
+    }
+
+    #[test]
+    fn what_does_not_fit_on_the_device_is_a_box() {
+        let mut r = Rig::new();
+        let limits = wgpu::Limits { max_buffer_size: 1 << 20, ..Default::default() };
+        (r.device, r.queue) = device_with(limits);
+        r.renderer = ViewportRenderer::new(&r.device);
+        r.run("create.sphere", json!({"radius": 0.05, "segments": 300, "rings": 300}));
+        let (picture, stats) = r.picture(DisplaySettings::default());
+        assert_eq!((stats.objects, stats.boxed, stats.triangles), (1, 1, 0));
+        assert!(different(&picture, &picture[..4].repeat(200 * 200)) > 300);
+        // A part of its edges fits.
+        let (_, wire) = r.picture(DisplaySettings { shading: Shading::Wireframe, ..Default::default() });
+        assert_eq!((wire.boxed, wire.draws > 0), (0, true));
     }
 }

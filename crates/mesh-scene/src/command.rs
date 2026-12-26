@@ -259,6 +259,9 @@ pub enum CommandError {
     Op(#[from] OpError),
     #[error("{0}")]
     Io(String),
+    /// More than this computer can hold.
+    #[error("{0}")]
+    TooMuch(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -282,6 +285,7 @@ impl CommandError {
             CommandError::Op(OpError::NotImplemented(_) | OpError::Topology(TopoError::NotImplemented(_))) => "unavailable",
             CommandError::Op(_) => "operation",
             CommandError::Io(_) => "io",
+            CommandError::TooMuch(_) => "too_much",
             CommandError::Failed(_) => "failed",
         }
     }

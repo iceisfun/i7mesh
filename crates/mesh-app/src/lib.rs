@@ -11,6 +11,7 @@ mod headless;
 mod image_out;
 mod server;
 mod settings;
+pub mod watch;
 mod window;
 
 pub use cli::{Args, ControlAddress, USAGE};

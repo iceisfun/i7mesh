@@ -187,8 +187,8 @@ pub struct Shape {
 }
 
 impl Shape {
-    pub fn new(label: impl Into<String>, mesh: PolyMesh) -> Self {
-        Shape { id: ShapeId::new(), label: label.into(), mesh: Arc::new(mesh), source: None, meta: Map::new(), stored: None }
+    pub fn new(label: impl Into<String>, mesh: impl Into<Arc<PolyMesh>>) -> Self {
+        Shape { id: ShapeId::new(), label: label.into(), mesh: mesh.into(), source: None, meta: Map::new(), stored: None }
     }
 }
 
@@ -434,24 +434,41 @@ impl Document {
 
     /// World box of the vertices of the subtree.
     pub fn world_bounds(&self, id: NodeId) -> Aabb {
-        self.subtree(id).into_iter().fold(Aabb::EMPTY, |b, n| match self.mesh_of(n) {
-            Some(mesh) => {
-                let m = self.world_matrix(n);
-                b.union(Aabb::from_points(mesh.vertices().iter().map(|v| m.transform_point3(v.position))))
-            }
-            None => b,
-        })
+        self.subtree(id).into_iter().fold(Aabb::EMPTY, |b, n| b.union(self.own_bounds(n)))
     }
 
     /// World box of everything shown.
     pub fn scene_bounds(&self) -> Aabb {
-        self.nodes().filter(|n| self.is_shown(n.id)).fold(Aabb::EMPTY, |b, n| match self.mesh_of(n.id) {
-            Some(mesh) => {
-                let m = self.world_matrix(n.id);
-                b.union(Aabb::from_points(mesh.vertices().iter().map(|v| m.transform_point3(v.position))))
-            }
-            None => b,
-        })
+        self.nodes().filter(|n| self.is_shown(n.id)).fold(Aabb::EMPTY, |b, n| b.union(self.own_bounds(n.id)))
+    }
+
+    /// World box of the vertices of one node.
+    fn own_bounds(&self, id: NodeId) -> Aabb {
+        let Some(mesh) = self.mesh_of(id) else { return Aabb::EMPTY };
+        let m = self.world_matrix(id);
+        // Without a rotation the box of the shape becomes the box in the world, which spares the vertices.
+        let straight = |v: DVec3| v.to_array().iter().filter(|x| **x != 0.0).count() == 1;
+        let l = m.matrix3;
+        if [l.x_axis, l.y_axis, l.z_axis, l.row(0), l.row(1), l.row(2)].into_iter().all(straight) {
+            let b = mesh.bounds();
+            return if b.is_empty() { b } else { b.transformed(&m) };
+        }
+        Aabb::from_points(mesh.vertices().iter().map(|v| m.transform_point3(v.position)))
+    }
+
+    /// About how much memory it takes to write the scene to a file.
+    pub fn bytes_to_save(&self) -> u64 {
+        /// For a face with its vertices and edges, as a record and on its way to the file.
+        const FACE: u64 = 400;
+        let mut seen = HashSet::new();
+        self.shapes().filter(|s| seen.insert(Arc::as_ptr(&s.mesh))).map(|s| s.mesh.faces().len() as u64 * FACE).sum()
+    }
+
+    /// Memory for the meshes that `before` did not have. What is shared counts once.
+    pub(crate) fn mesh_bytes_beyond(&self, before: &Document) -> u64 {
+        let mut seen: HashSet<*const PolyMesh> = before.shapes().map(|s| Arc::as_ptr(&s.mesh)).collect();
+        let new = self.shapes().filter(|s| seen.insert(Arc::as_ptr(&s.mesh)));
+        new.map(|s| before.shape(s.id).map_or_else(|| s.mesh.bytes(), |old| s.mesh.bytes_beyond(&old.mesh))).sum()
     }
 
     /// Refuses what is not finite or beyond [`MAX_SIZE`]. Only what differs from `before` is looked at.
@@ -629,9 +646,14 @@ impl Document {
     }
 
     /// Replaces the mesh of a shape. `source` says whether creation inputs still describe it.
-    pub fn set_mesh(&mut self, shape: ShapeId, mesh: PolyMesh, source: Option<PrimitiveSource>) -> Result<(), SceneError> {
+    pub fn set_mesh(
+        &mut self,
+        shape: ShapeId,
+        mesh: impl Into<Arc<PolyMesh>>,
+        source: Option<PrimitiveSource>,
+    ) -> Result<(), SceneError> {
         let s = self.shapes.get_mut(&shape).map(Arc::make_mut).ok_or(SceneError::MissingShape(shape))?;
-        s.mesh = Arc::new(mesh);
+        s.mesh = mesh.into();
         s.source = source;
         s.stored = None;
         Ok(())

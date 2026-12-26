@@ -343,3 +343,26 @@ fn a_large_mesh_is_saved_and_opened_in_reasonable_time() {
     assert_same(&doc, &back);
     assert!(start.elapsed().as_secs() < 60);
 }
+
+#[test]
+fn copies_share_their_mesh_again_after_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("a.i7mesh");
+    let mut doc = Document::new();
+    let mut mesh = cube(0.02);
+    // With an attributes record.
+    let edge = mesh.edges()[0].id;
+    mesh.set_hard(edge, true).unwrap();
+    let mesh = Arc::new(mesh);
+    for i in 0..3 {
+        let shape = doc.insert_shape(Shape::new("Cube", mesh.clone()));
+        doc.insert_node(Node::new(format!("Cube{i}"), Payload::Mesh(shape))).unwrap();
+    }
+    save(&doc, &to).unwrap();
+    assert_eq!(objects(&to).iter().filter(|(_, kind, _)| kind == "polygon.v1").count(), 1);
+    let back = load(&to).unwrap().document;
+    assert_same(&doc, &back);
+    let meshes: Vec<_> = back.shapes().map(|s| s.mesh.clone()).collect();
+    assert_eq!(meshes.len(), 3);
+    assert!(meshes.iter().all(|m| Arc::ptr_eq(m, &meshes[0])));
+}

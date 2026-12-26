@@ -158,8 +158,20 @@ pub fn separate(mesh: &PolyMesh) -> Result<Vec<PolyMesh>, OpError> {
     Ok(out)
 }
 
-/// More faces than this are refused before any work is done.
-const MOST_FACES: usize = 4_000_000;
+/// More faces than this are refused before any work is done. The limit is that of the numbers of 32 bits in which
+/// pictures and searches count corners; what memory allows ends much earlier on most computers, and callers look
+/// at that.
+const MOST_FACES: usize = 500_000_000;
+
+/// Memory for a face of a finished mesh with its share of vertices and edges, what is derived from it for
+/// drawing and picking, and what an operation holds while it makes it. Measured, and rounded up.
+pub const FACE_BYTES: u64 = 1500;
+
+/// How many faces [`subdivide`] makes.
+pub fn subdivided_faces(mesh: &PolyMesh, levels: u32) -> usize {
+    let corners: usize = mesh.faces().iter().map(|f| f.corners().count()).sum();
+    corners.saturating_mul(4usize.saturating_pow(levels.saturating_sub(1)))
+}
 
 /// Catmull-Clark subdivision. Also used for the smooth preview of the viewport.
 ///
@@ -173,8 +185,7 @@ pub fn subdivide(mesh: &PolyMesh, levels: u32) -> OpResult {
     if mesh.faces().is_empty() {
         return Err(OpError::EmptyInput("the mesh has no faces"));
     }
-    let corners: usize = mesh.faces().iter().map(|f| f.corners().count()).sum();
-    let faces = corners.saturating_mul(4usize.pow(levels - 1));
+    let faces = subdivided_faces(mesh, levels);
     if faces > MOST_FACES {
         return Err(OpError::bad("levels", format!("would make {faces} faces; the limit is {MOST_FACES}")));
     }

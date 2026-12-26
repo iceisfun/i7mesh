@@ -652,6 +652,35 @@ fn unsaved_work_is_copied_and_the_copy_goes_when_it_is_saved() {
     assert_eq!(copies("lock"), 0, "a proper end leaves nothing");
 }
 
+#[test]
+fn a_panic_leaves_a_copy_of_the_last_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let recovery = dir.path().join("recovery");
+    let work = |fail: bool| {
+        let recovery = recovery.clone();
+        std::thread::spawn(move || {
+            let mut app = App::new();
+            app.0.shell_mut().enable_recovery(&recovery).unwrap();
+            app.run("create.box", json!({}));
+            app.run("create.cone", json!({}));
+            assert!(!fail, "on purpose");
+        })
+        .join()
+    };
+    work(false).unwrap();
+    assert_eq!(std::fs::read_dir(&recovery).unwrap().count(), 0);
+    work(true).unwrap_err();
+    let mut app = App::new();
+    assert_eq!(app.0.shell_mut().enable_recovery(&recovery), Ok(1));
+    let found = app.run("file.recover", json!({}))["data"]["copies"][0]["id"].clone();
+    app.run("file.recover", json!({"id": found}));
+    assert_eq!(app.0.shell().engine().document().node_count(), 2);
+    // The same for a program that notices that it has to end.
+    assert_eq!(app.0.shell_mut().rescue(), Ok(true));
+    drop(app);
+    assert_eq!(App::new().0.shell_mut().enable_recovery(&recovery), Ok(1));
+}
+
 /// The real program, ended by force.
 #[cfg(unix)]
 #[test]

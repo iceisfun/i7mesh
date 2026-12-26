@@ -24,6 +24,7 @@ use mesh_core::{ComponentId, ComponentKind, EdgeId, FaceId, NodeId, ShapeId, Ver
 use mesh_ops::OpResult;
 use mesh_topology::PolyMesh;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) type StateFn = fn(&mut DocState, &Params) -> Result<CommandOutcome, CommandError>;
 
@@ -168,6 +169,16 @@ fn on_faces_or_meshes(
     }
 }
 
+/// What an operation made of a mesh. Copies have shapes of their own but share the mesh until one is edited;
+/// when the same is done to all of them, it is done once and they go on sharing.
+struct Done {
+    from: Arc<PolyMesh>,
+    comps: Vec<ComponentId>,
+    r: mesh_ops::OpOutput,
+    to: Arc<PolyMesh>,
+    changed: bool,
+}
+
 fn apply(
     s: &mut DocState,
     what: &str,
@@ -196,12 +207,25 @@ fn apply(
     let mut out = CommandOutcome::message(what);
     let mut picked = Vec::new();
     let mut edited = false;
+    let mut done: Vec<Done> = Vec::new();
     for (shape, node, comps) in groups {
         let mesh = s.doc.shape(shape).map(|x| x.mesh.clone()).ok_or(crate::SceneError::MissingShape(shape))?;
-        let r = op(&mesh, &comps)?;
-        out.notes.extend(r.diagnostics);
-        picked.extend(r.select.iter().map(|c| SelectionItem::component(node, *c)));
-        if r.mesh == *mesh {
+        let same = done.iter().position(|d| Arc::ptr_eq(&d.from, &mesh) && d.comps == comps);
+        let i = match same {
+            Some(i) => i,
+            None => {
+                let r = op(&mesh, &comps)?;
+                let changed = r.mesh != *mesh;
+                done.push(Done { to: Arc::new(r.mesh.clone()), r, changed, comps, from: mesh });
+                done.len() - 1
+            }
+        };
+        let Done { r, to, changed, .. } = &done[i];
+        out.notes.extend(r.diagnostics.iter().cloned());
+        if s.selection.mode != SelectMode::Object {
+            picked.extend(r.select.iter().map(|c| SelectionItem::component(node, *c)));
+        }
+        if !changed {
             continue;
         }
         edited = true;
@@ -212,7 +236,7 @@ fn apply(
             let now = if users.contains(&n) { follow(c) } else { vec![c] };
             now.into_iter().map(|c| SelectionItem::component(n, c)).collect()
         });
-        s.doc.set_mesh(shape, r.mesh.clone(), None)?;
+        s.doc.set_mesh(shape, to.clone(), None)?;
     }
     if !edited {
         // Not even a pinned part separates for an edit that does nothing.

@@ -16,7 +16,8 @@ use mesh_core::{DMat3, DVec2};
 use mesh_scene::{CommandCall, SelectMode, SelectOp, SelectionItem, SessionKind};
 use mesh_view::{
     Camera, DisplaySettings, Drag, Feature, FrameInput, Gizmo, GizmoDelta, GizmoKind, GridSettings, OverlayPrim, Palette,
-    PickFilter, SnapHit, SnapKind, SnapSettings, View, ViewTarget, ViewportRenderer, pick_at, pick_rect, snap_at, support, wgpu,
+    PickFilter, RenderStats, SnapHit, SnapKind, SnapSettings, View, ViewTarget, ViewportRenderer, pick_at, pick_rect, snap_at,
+    support, wgpu,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -82,6 +83,7 @@ struct Drawn {
     texture: TextureId,
     /// What the texture shows.
     key: Option<Key>,
+    stats: RenderStats,
 }
 
 #[derive(Clone, PartialEq)]
@@ -102,14 +104,14 @@ impl PaneRenderer {
     }
 
     /// Draws the pane into its texture unless nothing changed.
-    fn draw(&mut self, shell: &Shell, gpu: &RenderState, id: PaneId, key: Key) -> TextureId {
+    fn draw(&mut self, shell: &Shell, gpu: &RenderState, id: PaneId, key: Key) -> (TextureId, RenderStats) {
         let pixels = key.view.size * key.view.pixels_per_point;
         let size = [pixels.x.round() as u32, pixels.y.round() as u32];
         let make = || ViewTarget::new(&gpu.device, size);
         let drawn = self.panes.entry(id).or_insert_with(|| {
             let target = make();
             let texture = gpu.renderer.write().register_native_texture(&gpu.device, target.view(), wgpu::FilterMode::Nearest);
-            Drawn { target, texture, key: None }
+            Drawn { target, texture, key: None, stats: RenderStats::default() }
         });
         if drawn.target.size() != size && drawn.key.as_ref().is_none_or(|k| *k != key) {
             drawn.target = make();
@@ -131,10 +133,10 @@ impl PaneRenderer {
                 hover: key.hover,
                 overlay: &key.overlay,
             };
-            self.renderer.render(&gpu.device, &gpu.queue, &drawn.target, &input);
+            drawn.stats = self.renderer.render(&gpu.device, &gpu.queue, &drawn.target, &input);
             drawn.key = Some(key);
         }
-        drawn.texture
+        (drawn.texture, drawn.stats)
     }
 }
 
@@ -327,7 +329,7 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
         overlay,
         palette: shell.prefs.palette(),
     };
-    let texture = renderer.draw(shell, gpu, id, key);
+    let (texture, stats) = renderer.draw(shell, gpu, id, key);
     let painter = ui.painter_at(full);
     painter.image(texture, body, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     if shell.workspace.active == id {
@@ -336,6 +338,10 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
     crate::order::label(shell, ui, id, &view, body);
     if pane.display.show_statistics {
         statistics(shell, ui, body);
+    }
+    if let Some(text) = left_out(&stats) {
+        let at = body.min + egui::vec2(8.0, if pane.display.show_statistics { 56.0 } else { 6.0 });
+        painter.text(at, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(11.0), text_color(shell));
     }
     if let Some(Gesture { pane, kind: GestureKind::Select, start, last, travel, .. }) = &shell.gesture
         && *pane == id
@@ -353,6 +359,29 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
     }
 }
 
+/// What the picture does not show although it should, so that nobody takes it for the scene.
+fn left_out(stats: &RenderStats) -> Option<String> {
+    let objects = |n: usize| if n == 1 { "1 object".to_owned() } else { format!("{n} objects") };
+    let mut lines = Vec::new();
+    if stats.boxed > 0 {
+        lines.push(format!("{} shown as a box: no room on the graphics device", objects(stats.boxed)));
+    }
+    if stats.unsmoothed > 0 {
+        lines.push(format!("{} not shown smooth: too dense, or it cannot be smoothed", objects(stats.unsmoothed)));
+    }
+    // Two pixels are hardly to be seen.
+    if stats.coarse > 2 {
+        lines.push("Fine details are left out to keep the display quick".to_owned());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Readable on the background of the panes.
+fn text_color(shell: &Shell) -> Color32 {
+    let [r, g, b] = shell.prefs.palette().background;
+    Color32::from_gray(if r + g + b > 1.5 { 30 } else { 210 })
+}
+
 fn statistics(shell: &Shell, ui: &Ui, body: Rect) {
     let doc = shell.engine().document();
     let count = |nodes: &mut dyn Iterator<Item = mesh_core::NodeId>| {
@@ -365,9 +394,7 @@ fn statistics(shell: &Shell, ui: &Ui, body: Rect) {
     let line = |name: &str, i: usize| format!("{name:<6} {:>8} {:>8}\n", all[i], selected[i]);
     let text = format!("{}{}{}", line("Verts", 0), line("Edges", 1), line("Faces", 2));
     let at = body.min + egui::vec2(8.0, 6.0);
-    let [r, g, b] = shell.prefs.palette().background;
-    let color = Color32::from_gray(if r + g + b > 1.5 { 30 } else { 210 });
-    ui.painter().text(at, egui::Align2::LEFT_TOP, text, egui::FontId::monospace(11.0), color);
+    ui.painter().text(at, egui::Align2::LEFT_TOP, text, egui::FontId::monospace(11.0), text_color(shell));
 }
 
 fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: bool) {
