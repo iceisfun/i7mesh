@@ -1,0 +1,6 @@
+/target/
+/target-*/
+# Screenshots and scenes written by hand runs of the headless app
+/out/
+# Release packages
+*.zip

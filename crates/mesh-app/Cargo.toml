@@ -1,0 +1,39 @@
+[package]
+name = "mesh-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "i7mesh"
+path = "src/main.rs"
+
+# Here rather than in mesh-mcp so that both programs are always built side by side: the server starts
+# the i7mesh next to it, and Cargo gives tests only the programs of their own package.
+[[bin]]
+name = "i7mesh-mcp"
+path = "src/bin/i7mesh-mcp.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+mesh-scene.workspace = true
+mesh-store.workspace = true
+mesh-view.workspace = true
+mesh-ui.workspace = true
+mesh-control.workspace = true
+mesh-mcp.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui-wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+pollster.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+tempfile.workspace = true

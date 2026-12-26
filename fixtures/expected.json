@@ -1,0 +1,68 @@
+{
+  "array.i7mesh": {
+    "root": "babc87e6bb707d8e690ac6b23a142f4a90272e28a0984af4e9baf3db877bacb4",
+    "objects": 4,
+    "occurrences": [
+      {
+        "part": "c10deaeade74b6a737a22e6bf22f12450bc06797195470e8f65218daddd11579",
+        "pinned": true,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 3.4,
+        "volume_mm3": 9545.34909
+      },
+      {
+        "part": "c10deaeade74b6a737a22e6bf22f12450bc06797195470e8f65218daddd11579",
+        "pinned": true,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 3.4,
+        "volume_mm3": 9545.34909
+      },
+      {
+        "part": "c10deaeade74b6a737a22e6bf22f12450bc06797195470e8f65218daddd11579",
+        "pinned": true,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 3.4,
+        "volume_mm3": 9545.34909
+      }
+    ]
+  },
+  "unique.i7mesh": {
+    "root": "940e48340afec1297b8955e817cd0c03e885499b99b686a6287c1a6ee9d480bb",
+    "objects": 6,
+    "occurrences": [
+      {
+        "part": "c10deaeade74b6a737a22e6bf22f12450bc06797195470e8f65218daddd11579",
+        "pinned": true,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 3.4,
+        "volume_mm3": 9545.34909
+      },
+      {
+        "part": "ea56b613ea193838ebfeb469f21e48b04b5bd3c82d0f412b98c7a78b7d3d6d66",
+        "pinned": false,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 4.2,
+        "volume_mm3": 9516.605359
+      },
+      {
+        "part": "c10deaeade74b6a737a22e6bf22f12450bc06797195470e8f65218daddd11579",
+        "pinned": true,
+        "vertices": 128,
+        "edges": 256,
+        "faces": 128,
+        "minimum_bore_mm": 3.4,
+        "volume_mm3": 9545.34909
+      }
+    ]
+  }
+}

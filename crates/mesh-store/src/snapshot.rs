@@ -1,0 +1,537 @@
+use crate::container::{self, ATTRIBUTES, Objects, PART, POLYGON, PROJECT, SCENE, name_of, object_digest, parse};
+use crate::json::{Fields, to_bytes};
+use crate::polygon::{apply_attributes, encode_attributes};
+use crate::scene_record::{Kind, MAX_DEPTH, NodeRecord, decode_materials, encode_materials};
+use crate::{StoreError, atomic, decode_polygon, encode_polygon};
+use mesh_core::{LengthUnit, NodeId, ShapeId};
+use mesh_ops::PrimitiveSource;
+use mesh_scene::{Document, Node, Payload, RawObject, SelectionItem, Shape, StoredShape};
+use mesh_topology::PolyMesh;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Written into `requires` when a scene has nodes without a part, which older readers cannot show.
+const GROUP_NODES: &str = "group-nodes.v1";
+const KNOWN_FEATURES: [&str; 2] = [GROUP_NODES, POLYGON];
+
+/// Keys of a part record that become fields of [`Shape`]. The others are its `meta`.
+const PART_FIELDS: [&str; 4] = ["label", "primitive", "refs", "shape_id"];
+
+#[derive(Debug)]
+pub struct LoadReport {
+    pub document: Document,
+    /// Things worth telling the user that did not stop the file from opening.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveReport {
+    /// Digest of the project record.
+    pub root: String,
+    pub objects: usize,
+    pub bytes: u64,
+    /// What was written differently from the document in memory.
+    pub warnings: Vec<String>,
+}
+
+/// Opens read-only, verifies identity, digests, references and geometry, and rebuilds the
+/// document. Records are kept in `Document::raw_objects` and `Shape::stored` so that unchanged
+/// parts are written back byte for byte.
+pub fn load(path: &Path) -> Result<LoadReport, StoreError> {
+    let c = container::read(path)?;
+    let mut warnings = Vec::new();
+    if c.unreachable > 0 {
+        warnings.push(format!("{} unused records are left out when the file is saved", c.unreachable));
+    }
+    let root = record(&c.objects, &c.root, PROJECT)?;
+    let document_id = root.get(|m| m.parsed("document_id"))?;
+    if c.document_id.parse() != Ok(document_id) {
+        return Err(root.damaged("its document id is not the one in the header"));
+    }
+    for f in root.get(requirements)? {
+        if !KNOWN_FEATURES.contains(&f) {
+            return Err(StoreError::UnsupportedFeature(f.to_owned()));
+        }
+    }
+    for (name, want) in [("axis", "RH_Y_UP"), ("length", "m")] {
+        let have = root.get(|m| m.text(name))?;
+        if have != want {
+            return Err(StoreError::UnsupportedFeature(format!("{name} {have}")));
+        }
+    }
+    let display = root.get(|m| m.text("display"))?;
+    let unit = LengthUnit::ALL.into_iter().find(|u| u.symbol() == display);
+    let unit = unit.ok_or_else(|| StoreError::UnsupportedFeature(format!("display unit {display}")))?;
+
+    let active = root.get(|m| m.text("active"))?;
+    let refs = root.get(|m| m.refs())?;
+    let scene = record(&c.objects, root.get(|m| m.reference(active))?, SCENE)?;
+    let others =
+        refs.iter().filter(|(a, d)| *a != active && c.objects.get(*d).is_some_and(|o| o.kind.starts_with("scene."))).count();
+    if others > 0 {
+        warnings.push(format!("the file has {others} more scenes; they are kept but not shown"));
+    }
+    let unknown: BTreeSet<&str> = c.objects.values().map(|o| o.kind.as_str()).filter(|k| !known_kind(k)).collect();
+    for kind in unknown {
+        warnings.push(format!("records of the kind '{kind}' are not used by this version; they are kept"));
+    }
+
+    let mut doc = Document::new();
+    doc.id = document_id;
+    doc.display_unit = unit;
+    doc.scene_id = scene.get(|m| m.parsed("scene_id"))?;
+    if let Some(v) = scene.map.get("materials") {
+        doc.materials = Arc::new(decode_materials(v).map_err(|e| scene.damaged(e))?);
+    }
+    read_nodes(&mut doc, &c.objects, &scene, &mut warnings)?;
+    if let Some(v) = scene.map.get("sets") {
+        let sets = BTreeMap::<String, Vec<SelectionItem>>::deserialize(v).map_err(|e| scene.damaged(format!("'sets': {e}")))?;
+        let kept = valid_sets(&doc, &sets);
+        if kept != sets {
+            warnings.push("saved selections named things that are not in the scene; those were dropped".into());
+        }
+        doc.sets = Arc::new(kept);
+    }
+    doc.raw_objects = Arc::new(c.objects);
+    Ok(LoadReport { document: doc, warnings })
+}
+
+fn known_kind(k: &str) -> bool {
+    [PROJECT, SCENE, PART, POLYGON, ATTRIBUTES].contains(&k)
+}
+
+struct Record {
+    name: String,
+    map: Map<String, Value>,
+}
+
+impl Record {
+    fn damaged(&self, problem: impl ToString) -> StoreError {
+        StoreError::damaged(&self.name, problem)
+    }
+    fn get<'a, T>(&'a self, f: impl FnOnce(&'a Map<String, Value>) -> Result<T, String>) -> Result<T, StoreError> {
+        f(&self.map).map_err(|e| self.damaged(e))
+    }
+}
+
+/// The object with this digest, which must have this kind.
+fn object<'a>(objects: &'a Objects, digest: &str, kind: &str) -> Result<&'a RawObject, StoreError> {
+    let o = objects.get(digest).ok_or_else(|| StoreError::damaged(name_of(kind, digest), "it is not in the file"))?;
+    let family = kind.split_once(".v").map_or(kind, |(f, _)| f);
+    if o.kind == kind {
+        Ok(o)
+    } else if o.kind.split_once(".v").is_some_and(|(f, _)| f == family) {
+        // The same thing in another version.
+        Err(StoreError::UnsupportedFeature(o.kind.clone()))
+    } else {
+        Err(StoreError::damaged(name_of(&o.kind, digest), format!("a {kind} record is expected here")))
+    }
+}
+
+fn record(objects: &Objects, digest: &str, kind: &str) -> Result<Record, StoreError> {
+    let o = object(objects, digest, kind)?;
+    Ok(Record { name: name_of(kind, digest), map: parse(o, digest)? })
+}
+
+fn requirements(m: &Map<String, Value>) -> Result<Vec<&str>, String> {
+    let list = m.field("requires")?.as_array().ok_or("'requires' is not a list")?;
+    list.iter().map(|v| v.as_str().ok_or_else(|| "'requires' has an entry that is not text".to_owned())).collect()
+}
+
+fn read_nodes(doc: &mut Document, objects: &Objects, scene: &Record, warnings: &mut Vec<String>) -> Result<(), StoreError> {
+    let list = scene.get(|m| m.field("nodes")?.as_array().ok_or_else(|| "'nodes' is not a list".to_owned()))?;
+    let mut nodes = Vec::with_capacity(list.len());
+    let mut children: HashMap<Option<NodeId>, Vec<usize>> = HashMap::new();
+    let mut ids = HashMap::with_capacity(list.len());
+    for (i, v) in list.iter().enumerate() {
+        let n = NodeRecord::decode(v).map_err(|e| scene.damaged(e))?;
+        if ids.insert(n.id, i).is_some() {
+            return Err(scene.damaged(format!("two nodes have the id {}", n.id)));
+        }
+        children.entry(n.parent).or_default().push(i);
+        nodes.push(n);
+    }
+    if let Some(n) = nodes.iter().find(|n| n.parent.is_some_and(|p| !ids.contains_key(&p))) {
+        return Err(scene.damaged(format!("the parent of node {} is not in the scene", n.id)));
+    }
+
+    // Parents first, brothers and sisters in list order.
+    let refs: HashMap<&str, &str> = scene.get(|m| m.refs())?.into_iter().collect();
+    let mut parts = Parts { objects, loaded: HashMap::new(), meshes: HashMap::new() };
+    let mut open: Vec<(usize, usize)> = children.get(&None).into_iter().flatten().rev().map(|i| (0, *i)).collect();
+    while let Some((depth, i)) = open.pop() {
+        let n = &nodes[i];
+        if depth >= MAX_DEPTH {
+            return Err(scene.damaged(format!("nodes are nested deeper than {MAX_DEPTH}")));
+        }
+        let payload = match (&n.part, n.kind) {
+            (Some(alias), _) => {
+                let digest = refs.get(alias.as_str()).copied();
+                let digest = digest.ok_or_else(|| scene.damaged(format!("node {} uses the unknown part '{alias}'", n.id)))?;
+                if n.pin.as_ref().is_some_and(|p| p.revision != digest) {
+                    return Err(scene.damaged(format!("node {} is pinned to another revision than its part", n.id)));
+                }
+                Payload::Mesh(parts.shape(doc, digest, warnings)?)
+            }
+            (None, Kind::Datum) => Payload::Datum,
+            (None, _) => Payload::Group,
+        };
+        if n.channels_ignored {
+            warnings.push(format!("the channels of '{}' did not fit its matrix and were recomputed", n.name));
+        }
+        doc.insert_node(Node {
+            id: n.id,
+            parent: n.parent,
+            transform: n.transform,
+            visible: n.visible,
+            locked: n.locked,
+            pin: n.pin.clone(),
+            ..Node::new(n.name.clone(), payload)
+        })?;
+        open.extend(children.get(&Some(n.id)).into_iter().flatten().rev().map(|c| (depth + 1, *c)));
+    }
+    if doc.node_count() != nodes.len() {
+        return Err(scene.damaged("some nodes are their own ancestors"));
+    }
+    Ok(())
+}
+
+/// Loads every part and polygon record once.
+struct Parts<'a> {
+    objects: &'a Objects,
+    loaded: HashMap<String, ShapeId>,
+    meshes: HashMap<String, PolyMesh>,
+}
+
+impl Parts<'_> {
+    fn shape(&mut self, doc: &mut Document, digest: &str, warnings: &mut Vec<String>) -> Result<ShapeId, StoreError> {
+        if let Some(id) = self.loaded.get(digest) {
+            return Ok(*id);
+        }
+        let part = record(self.objects, digest, PART)?;
+        let fields = PartFields::decode(&part.map).map_err(|e| part.damaged(e))?;
+        if fields.source.is_none() && part.map.get("primitive").is_some_and(|v| !v.is_null()) {
+            warnings.push(format!("the creation inputs of '{}' are not known to this version", fields.label));
+        }
+        let surface = part.get(|m| m.reference("surface"))?;
+        let mut mesh = self.surface(surface)?;
+        if let Some(a) = part.get(|m| m.refs())?.into_iter().find(|(a, _)| *a == "attributes").map(|(_, d)| d) {
+            let o = self.objects.get(a).filter(|o| o.kind == ATTRIBUTES);
+            // Another version was reported with the unknown kinds.
+            if let Some(o) = o {
+                let done = apply_attributes(&mesh, surface, &o.data).map_err(|e| rename(e, name_of(ATTRIBUTES, a)))?;
+                match done {
+                    Some(m) => mesh = m,
+                    None => warnings.push(format!(
+                        "the uvs, hard edges and materials of '{}' belong to other geometry and were dropped",
+                        fields.label
+                    )),
+                }
+            }
+        }
+        if mesh.faces().iter().any(|f| f.loops.len() > 1) {
+            warnings.push(format!("'{}' has faces with inner loops, which this version cannot draw or export", fields.label));
+        }
+        let mut id: ShapeId = part.get(|m| m.parsed("shape_id"))?;
+        if doc.shape(id).is_some() {
+            // Two revisions of one published part in the same scene.
+            id = ShapeId::new();
+        }
+        let stored = Some(StoredShape { part: digest.to_owned(), surface: surface.to_owned() });
+        doc.insert_shape(Shape { id, stored, source: fields.source, meta: fields.meta, ..Shape::new(fields.label, mesh) });
+        self.loaded.insert(digest.to_owned(), id);
+        Ok(id)
+    }
+
+    fn surface(&mut self, digest: &str) -> Result<PolyMesh, StoreError> {
+        if let Some(m) = self.meshes.get(digest) {
+            return Ok(m.clone());
+        }
+        let o = object(self.objects, digest, POLYGON)?;
+        let mesh = decode_polygon(&o.data).map_err(|e| rename(e, name_of(POLYGON, digest)))?;
+        self.meshes.insert(digest.to_owned(), mesh.clone());
+        Ok(mesh)
+    }
+}
+
+/// The same finding with the record it was found in.
+fn rename(e: StoreError, record: String) -> StoreError {
+    match e {
+        StoreError::Damaged { problem, .. } => StoreError::Damaged { record, problem },
+        e => e,
+    }
+}
+
+/// What a part record says apart from its geometry and id.
+#[derive(PartialEq)]
+struct PartFields {
+    label: String,
+    source: Option<PrimitiveSource>,
+    /// Including, under `refs`, the references this version does not know.
+    meta: Map<String, Value>,
+}
+
+impl PartFields {
+    fn decode(m: &Map<String, Value>) -> Result<Self, String> {
+        let mut meta: Map<String, Value> =
+            m.iter().filter(|(k, _)| !PART_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let refs: Map<String, Value> = m
+            .refs()?
+            .into_iter()
+            .filter(|(a, _)| !["surface", "attributes"].contains(a))
+            .map(|(a, d)| (a.to_owned(), d.into()))
+            .collect();
+        if !refs.is_empty() {
+            meta.insert("refs".into(), refs.into());
+        }
+        let source = m.get("primitive").and_then(|v| PrimitiveSource::deserialize(v).ok());
+        Ok(PartFields { label: m.text("label")?.to_owned(), source, meta })
+    }
+}
+
+/// Without the items that point at nothing.
+fn valid_sets(doc: &Document, sets: &BTreeMap<String, Vec<SelectionItem>>) -> BTreeMap<String, Vec<SelectionItem>> {
+    let ok = |i: &SelectionItem| match i.component {
+        None => doc.node(i.node).is_some(),
+        Some(c) => doc.mesh_of(i.node).is_some_and(|m| m.contains(c)),
+    };
+    sets.iter().map(|(name, items)| (name.clone(), items.iter().copied().filter(ok).collect())).collect()
+}
+
+/// Writes a sibling temporary file, reopens and verifies it, then replaces `path` atomically. The
+/// old file survives any failure.
+pub fn save(doc: &Document, path: &Path) -> Result<SaveReport, StoreError> {
+    container::refuse_open_database(path)?;
+    let mut w = Writer { doc, old: &doc.raw_objects, new: Objects::new(), warnings: Vec::new() };
+    let root = w.project()?;
+    let Writer { new, warnings, .. } = w;
+    let objects = container::closure(&root, |d| Ok(new.get(d).or_else(|| doc.raw_objects.get(d)).cloned()))?;
+    let bytes = atomic::replace(path, |tmp| {
+        container::write(tmp, &doc.id.to_string(), &root, &objects)?;
+        let back = load(tmp).map_err(|e| StoreError::CannotSave(format!("the new file did not pass its check: {e}")))?;
+        if let Some(what) = difference(doc, &back.document) {
+            return Err(StoreError::CannotSave(format!("the new file did not pass its check: {what} came back different")));
+        }
+        Ok(std::fs::metadata(tmp).map_err(StoreError::io(tmp))?.len())
+    })?;
+    Ok(SaveReport { root, objects: objects.len(), bytes, warnings })
+}
+
+/// The first thing in which a file read back differs from what was to be saved.
+fn difference(want: &Document, have: &Document) -> Option<String> {
+    if want.id != have.id || want.scene_id != have.scene_id || want.display_unit != have.display_unit {
+        return Some("the document settings".into());
+    }
+    if want.materials != have.materials {
+        return Some("the material list".into());
+    }
+    if valid_sets(want, &want.sets) != *have.sets {
+        return Some("a saved selection".into());
+    }
+    let (a, b) = (want.walk(), have.walk());
+    if a.len() != b.len() {
+        return Some("the number of nodes".into());
+    }
+    for ((_, a), (_, b)) in a.into_iter().zip(b) {
+        let node = |n: &Node| NodeRecord::new(n, None, None);
+        if node(a) != node(b) {
+            return Some(format!("the node '{}'", a.name));
+        }
+        let same = match (want.shape_of(a.id), have.shape_of(b.id)) {
+            (Some(x), Some(y)) => x.label == y.label && x.source == y.source && x.mesh == y.mesh,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Some(format!("the shape of '{}'", a.name));
+        }
+    }
+    None
+}
+
+struct Writer<'a> {
+    doc: &'a Document,
+    /// Records of the file the document came from.
+    old: &'a Objects,
+    new: Objects,
+    warnings: Vec<String>,
+}
+
+impl Writer<'_> {
+    fn put(&mut self, kind: &str, data: Vec<u8>) -> String {
+        let digest = object_digest(kind, &data);
+        self.new.insert(digest.clone(), RawObject { kind: kind.to_owned(), data: data.into() });
+        digest
+    }
+
+    /// Reuses the old record when the content is the same, although this writer would spell it
+    /// differently.
+    fn put_json(&mut self, kind: &str, old: Option<(&str, &Map<String, Value>)>, map: Map<String, Value>) -> String {
+        match old {
+            Some((digest, before)) if *before == map => digest.to_owned(),
+            _ => self.put(kind, to_bytes(&Value::Object(map))),
+        }
+    }
+
+    fn project(&mut self) -> Result<String, StoreError> {
+        let old = container::root_of(self.old);
+        let old = old.map(|d| Ok::<_, StoreError>((parse(&self.old[&d], &d)?, d))).transpose()?;
+        let mut m = old.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        let active = m.text("active").unwrap_or("main").to_owned();
+        let old_scene = m.reference(&active).ok().map(str::to_owned);
+        let scene = self.scene(old_scene.as_deref())?;
+
+        let mut requires: BTreeSet<String> =
+            requirements(&m).unwrap_or_default().into_iter().map(str::to_owned).chain([POLYGON.to_owned()]).collect();
+        if self.doc.nodes().any(|n| n.shape().is_none()) {
+            requires.insert(GROUP_NODES.into());
+        }
+        // The order in an old record has no meaning; keep it.
+        if requirements(&m).unwrap_or_default().len() != requires.len() {
+            m.insert("requires".into(), json!(requires));
+        }
+        let mut refs = m.get("refs").and_then(Value::as_object).cloned().unwrap_or_default();
+        refs.insert(active.clone(), scene.into());
+        m.insert("refs".into(), refs.into());
+        m.insert("active".into(), active.into());
+        m.insert("axis".into(), "RH_Y_UP".into());
+        m.insert("length".into(), "m".into());
+        m.insert("display".into(), self.doc.display_unit.symbol().into());
+        if m.parsed("document_id") != Ok(self.doc.id) {
+            m.insert("document_id".into(), json!(self.doc.id));
+        }
+        Ok(self.put_json(PROJECT, old.as_ref().map(|(m, d)| (d.as_str(), m)), m))
+    }
+
+    fn scene(&mut self, old: Option<&str>) -> Result<String, StoreError> {
+        let doc = self.doc;
+        let before = old.map(|d| record(self.old, d, SCENE)).transpose()?;
+        let mut m = before.as_ref().map(|r| r.map.clone()).unwrap_or_default();
+        let old_refs: BTreeMap<String, String> =
+            m.refs().unwrap_or_default().into_iter().map(|(a, d)| (a.to_owned(), d.to_owned())).collect();
+        let old_nodes: HashMap<NodeId, &Value> = before
+            .iter()
+            .filter_map(|r| r.map.get("nodes")?.as_array())
+            .flatten()
+            .filter_map(|v| Some((v.as_object()?.parsed("id").ok()?, v)))
+            .collect();
+        let old_alias = |v: Option<&&Value>| v.and_then(|v| v.get("part")).and_then(Value::as_str).map(str::to_owned);
+
+        // References no node used were there for another reason and stay. The others are collected
+        // from the nodes again.
+        let used: BTreeSet<String> = old_nodes.values().filter_map(|v| old_alias(Some(v))).collect();
+        let mut refs = old_refs.clone();
+        refs.retain(|a, _| !used.contains(a));
+
+        let mut parts: HashMap<ShapeId, String> = HashMap::new();
+        let mut nodes = Vec::with_capacity(doc.node_count());
+        for (_, n) in doc.walk() {
+            let old_node = old_nodes.get(&n.id);
+            let mut pin = n.pin.clone();
+            let alias = match n.shape() {
+                None => None,
+                Some(id) => {
+                    let shape = doc.shape(id).ok_or(mesh_scene::SceneError::MissingShape(id))?;
+                    let digest = match parts.get(&id) {
+                        Some(d) => d.clone(),
+                        None => {
+                            let d = self.part(shape).map_err(|e| match e {
+                                StoreError::CannotSave(e) => StoreError::CannotSave(format!("'{}': {e}", n.name)),
+                                e => e,
+                            })?;
+                            parts.insert(id, d.clone());
+                            d
+                        }
+                    };
+                    if pin.as_ref().is_some_and(|p| p.revision != digest) {
+                        // Its geometry was changed through another object that shares the shape.
+                        pin = None;
+                        self.warnings.push(format!(
+                            "'{}' no longer has the geometry it was pinned to; it was saved without the pin",
+                            n.name
+                        ));
+                    }
+                    let holds = |a: &String| old_refs.get(a) == Some(&digest);
+                    let alias = old_alias(old_node)
+                        .filter(holds)
+                        .or_else(|| old_refs.iter().find(|(a, d)| **d == digest && used.contains(*a)).map(|(a, _)| a.clone()))
+                        .unwrap_or_else(|| {
+                            let taken = |a: &String| refs.get(a).is_some_and(|d| *d != digest);
+                            std::iter::once(id.to_string())
+                                .chain((2..).map(|i| format!("{id}-{i}")))
+                                .find(|a| !taken(a))
+                                .unwrap_or_default()
+                        });
+                    refs.insert(alias.clone(), digest);
+                    Some(alias)
+                }
+            };
+            if !n.transform.is_finite() || !n.transform.to_affine().is_finite() {
+                return Err(StoreError::CannotSave(format!("the placement of '{}' is not finite", n.name)));
+            }
+            nodes.push(NodeRecord::new(n, alias, pin).encode(old_node.copied()));
+        }
+        m.insert("refs".into(), json!(refs));
+        if !reordered_only_across_parents(m.get("nodes"), &nodes) {
+            m.insert("nodes".into(), nodes.into());
+        }
+        if m.parsed("scene_id") != Ok(doc.scene_id) {
+            m.insert("scene_id".into(), json!(doc.scene_id));
+        }
+
+        let old_materials = m.get("materials").and_then(|v| decode_materials(v).ok());
+        let default = Document::new().materials;
+        if old_materials.as_ref().unwrap_or(&default) != &*doc.materials {
+            m.insert("materials".into(), encode_materials(&doc.materials));
+        }
+        let sets = valid_sets(doc, &doc.sets);
+        if sets.is_empty() {
+            m.remove("sets");
+        } else {
+            m.insert("sets".into(), json!(sets));
+        }
+        let old = old.zip(before.as_ref().map(|r| &r.map));
+        Ok(self.put_json(SCENE, old, m))
+    }
+
+    fn part(&mut self, shape: &Shape) -> Result<String, StoreError> {
+        let fields = PartFields { label: shape.label.clone(), source: shape.source, meta: shape.meta.clone() };
+        if let Some(s) = &shape.stored
+            && let Some(o) = self.old.get(&s.part)
+            && PartFields::decode(&parse(o, &s.part)?).is_ok_and(|f| f == fields)
+        {
+            return Ok(s.part.clone());
+        }
+        let surface = self.put(POLYGON, encode_polygon(&shape.mesh)?);
+        let mut m = fields.meta;
+        let mut refs = m.remove("refs").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        if let Some(data) = encode_attributes(&shape.mesh, &surface)? {
+            refs.insert("attributes".into(), self.put(ATTRIBUTES, data).into());
+        }
+        refs.insert("surface".into(), surface.into());
+        m.insert("refs".into(), refs.into());
+        m.insert("label".into(), fields.label.into());
+        m.insert("shape_id".into(), json!(shape.id));
+        m.entry("source").or_insert_with(|| "baked".into());
+        if let Some(s) = fields.source {
+            m.insert("primitive".into(), json!(s));
+        }
+        Ok(self.put(PART, to_bytes(&Value::Object(m))))
+    }
+}
+
+/// The list in the old record may name children before their parent. That is the same scene as long
+/// as the nodes and the order under each parent agree.
+fn reordered_only_across_parents(old: Option<&Value>, new: &[Value]) -> bool {
+    let by_parent = |list: &[Value]| {
+        let mut m: HashMap<String, Vec<Value>> = HashMap::new();
+        for v in list {
+            m.entry(v.get("parent").map(Value::to_string).unwrap_or_default()).or_default().push(v.clone());
+        }
+        m
+    };
+    old.and_then(Value::as_array).is_some_and(|old| old == new || (old.len() == new.len() && by_parent(old) == by_parent(new)))
+}
