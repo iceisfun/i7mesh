@@ -8,8 +8,8 @@ use mesh_store::*;
 use mesh_topology::PolyMesh;
 use std::path::Path;
 
-const MM: ObjOptions = ObjOptions { unit: LengthUnit::Mm };
-const BINARY: StlOptions = StlOptions { unit: LengthUnit::Mm, ascii: false };
+const MM: ObjOptions = ObjOptions { unit: LengthUnit::Mm, up: UpAxis::Y };
+const BINARY: StlOptions = StlOptions { unit: LengthUnit::Mm, up: UpAxis::Y, ascii: false };
 
 type Triangle = [DVec3; 3];
 
@@ -89,6 +89,32 @@ fn mirrored_and_nested_placements_stay_right_side_out() {
 }
 
 #[test]
+fn the_up_axis_turns_the_part_and_keeps_it_right_side_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (stl, obj) = (dir.path().join("a.stl"), dir.path().join("a.obj"));
+    let (mut doc, n) = single(cube(0.01));
+    let t = &mut doc.edit(n).unwrap().transform;
+    (t.translation, t.scale) = (DVec3::new(0.001, 0.02, 0.003), DVec3::new(1.0, 3.0, 1.0));
+    let up = UpAxis::Z;
+    export_stl(&doc, &ExportScope::Scene, &stl, &BINARY).unwrap();
+    let as_is = read_stl(&stl);
+    export_stl(&doc, &ExportScope::Scene, &stl, &StlOptions { up, ..BINARY }).unwrap();
+    let turned = read_stl(&stl);
+    assert!((volume(&turned) - volume(&as_is)).abs() < 1e-3, "no mirror image");
+    for ((n, a), (m, b)) in as_is.iter().zip(&turned) {
+        let turn = |p: DVec3| DVec3::new(p.x, -p.z, p.y);
+        assert!((turn(*n) - *m).length() < 1e-6);
+        assert!(a.iter().zip(b).all(|(p, q)| (turn(*p) - *q).length() < 1e-4));
+    }
+    export_obj(&doc, &ExportScope::Scene, &obj, &ObjOptions { up, ..MM }).unwrap();
+    let text = std::fs::read_to_string(&obj).unwrap();
+    assert!(text.lines().nth(1).unwrap().ends_with("Z up"), "the file says so");
+    let m = &import_obj(&obj, &ObjImportOptions { unit: LengthUnit::Mm }).unwrap().objects[0].mesh;
+    let size = m.bounds().max - m.bounds().min;
+    assert!((size - DVec3::new(0.01, 0.01, 0.03)).length() < 1e-9, "{size}");
+}
+
+#[test]
 fn what_is_written_follows_the_scope() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.stl");
@@ -114,11 +140,11 @@ fn stl_units_text_and_precision() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.stl");
     let (mut doc, n) = single(cube(0.0254));
-    let inch = StlOptions { unit: LengthUnit::In, ascii: false };
+    let inch = StlOptions { unit: LengthUnit::In, up: UpAxis::Y, ascii: false };
     export_stl(&doc, &ExportScope::Scene, &path, &inch).unwrap();
     assert!((volume(&read_stl(&path)) - 1.0).abs() < 1e-6);
 
-    export_stl(&doc, &ExportScope::Scene, &path, &StlOptions { unit: LengthUnit::Mm, ascii: true }).unwrap();
+    export_stl(&doc, &ExportScope::Scene, &path, &StlOptions { unit: LengthUnit::Mm, up: UpAxis::Y, ascii: true }).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("solid ") && text.trim_end().lines().last().unwrap().starts_with("endsolid"));
     let p: Vec<DVec3> = text

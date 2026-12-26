@@ -18,6 +18,12 @@ pub(crate) enum Dialog {
     },
     /// Asks for the `path` of a command.
     File(FileDialog),
+    /// Copies of unsaved work were found.
+    Recover,
+    /// Something the person has to know before going on.
+    Notice {
+        text: String,
+    },
     About,
 }
 
@@ -44,6 +50,8 @@ impl Dialog {
             Dialog::Unsaved { .. } => "dialog.unsaved",
             Dialog::Changed { .. } => "dialog.changed",
             Dialog::File(_) => "dialog.file",
+            Dialog::Recover => "dialog.recover",
+            Dialog::Notice { .. } => "dialog.notice",
             Dialog::About => "dialog.about",
         }
     }
@@ -58,6 +66,8 @@ pub(crate) fn show(shell: &mut Shell, ctx: &Context) {
             Dialog::Unsaved { then } => unsaved(shell, ui, then),
             Dialog::Changed { path } => changed(shell, ui, path),
             Dialog::File(f) => file(shell, ui, f),
+            Dialog::Recover => recover(shell, ui),
+            Dialog::Notice { text } => notice(ui, text),
             Dialog::About => about(ui),
         }
     });
@@ -65,6 +75,9 @@ pub(crate) fn show(shell: &mut Shell, ctx: &Context) {
     // A command run from the dialog may have opened the next one.
     if r.inner && shell.dialog.is_none() {
         shell.dialog = Some(dialog);
+    } else if matches!(dialog, Dialog::Notice { .. }) {
+        // It may have been in the way at the start.
+        shell.offer_recovery();
     }
 }
 
@@ -117,11 +130,12 @@ fn changed(shell: &mut Shell, ui: &mut Ui, path: &Path) -> bool {
 
 fn file(shell: &mut Shell, ui: &mut Ui, f: &mut FileDialog) -> bool {
     let spec = shell.registry().get(&f.call.command).copied();
-    let opening = matches!(f.call.command.as_str(), "file.open" | "file.import_obj");
+    let opening = matches!(f.call.command.as_str(), "file.open" | "file.import_obj" | "keys.import");
     let extension = match f.call.command.as_str() {
         "file.export_obj" | "file.import_obj" => "obj",
         "file.export_stl" => "stl",
         "file.capture_view" => "png",
+        "keys.export" | "keys.import" => "json",
         _ => "i7mesh",
     };
     ui.heading(spec.map_or("File", |s| s.label));
@@ -176,9 +190,9 @@ fn file(shell: &mut Shell, ui: &mut Ui, f: &mut FileDialog) -> bool {
     }
     let exists = !folder && !f.name.trim().is_empty() && path.exists();
     if let Some(e) = &f.error {
-        ui.colored_label(theme::ERROR, e).tag("dialog.file.error", e, "label");
+        ui.colored_label(theme::of(ui.ctx()).error, e).tag("dialog.file.error", e, "label");
     } else if exists && !opening {
-        ui.colored_label(theme::ACCENT, "This file exists and will be replaced.");
+        ui.colored_label(theme::of(ui.ctx()).accent, "This file exists and will be replaced.");
     }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -214,6 +228,41 @@ fn file(shell: &mut Shell, ui: &mut Ui, f: &mut FileDialog) -> bool {
         !button(ui, "dialog.file.cancel", "Cancel", None)
     })
     .inner
+}
+
+fn recover(shell: &mut Shell, ui: &mut Ui) -> bool {
+    ui.heading("Recover unsaved work");
+    ui.label("The program ended without closing these scenes. Copies of them were kept:");
+    ui.add_space(6.0);
+    let mut stay = !shell.recovered().is_empty();
+    let found: Vec<_> = shell.recovered().iter().map(|f| (f.id.clone(), f.title(), f.about())).collect();
+    ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        egui::Grid::new("recovered").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+            for (i, (id, title, about)) in found.iter().enumerate() {
+                ui.label(title).tag(format!("dialog.recover.name.{i}"), title, "label").on_hover_text(about);
+                if button(ui, &format!("dialog.recover.open.{i}"), "Recover", None) {
+                    // With changes in the open scene this asks first, in another dialog.
+                    let r = shell.dispatch(&CommandCall::new("file.recover").with("id", id.as_str()));
+                    stay &= r.is_err();
+                }
+                if button(ui, &format!("dialog.recover.delete.{i}"), "Delete", None) {
+                    shell.dispatch(&CommandCall::new("file.discard_recovered").with("id", id.as_str())).ok();
+                    stay &= !shell.recovered().is_empty();
+                }
+                ui.end_row();
+            }
+        });
+    });
+    ui.add_space(8.0);
+    ui.weak("What is left here can be opened later with File > Recover Unsaved Work.");
+    stay & !button(ui, "dialog.recover.close", "Later", None)
+}
+
+fn notice(ui: &mut Ui, text: &str) -> bool {
+    ui.heading("Settings");
+    ui.label(text).tag("dialog.notice.text", text, "label");
+    ui.add_space(8.0);
+    !button(ui, "dialog.notice.close", "Close", None)
 }
 
 fn about(ui: &mut Ui) -> bool {

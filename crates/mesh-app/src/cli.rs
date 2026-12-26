@@ -10,8 +10,8 @@ usage: i7mesh [options] [FILE.i7mesh]
   --size WxH             window size in points (as last time, or 1600x1000)
   --scale S              pixels per point with --headless (1)
   --adapter KIND         auto, software or hardware
-  --profile PATH|none    settings file, read at the start and written at the end
-                         (the user's; none with --headless)
+  --profile PATH|none    settings file, read at the start and written after changes; copies of
+                         unsaved work go to a folder beside it (the user's; none with --headless)
   --commands             prints all commands as a table
   --version, --help";
 

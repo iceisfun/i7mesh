@@ -29,8 +29,9 @@ cargo run --bin i7mesh                   # a window
 cargo run --bin i7mesh -- part.i7mesh    # with a file
 ```
 
-Settings (options, keys, shelves, recent files, window size) are kept in
-`~/.config/i7mesh/profile.json`, or with `--profile PATH` elsewhere; `--profile none` keeps nothing.
+Settings (preferences, options, keys, shelves, recent files, window size) are kept in
+`~/.config/i7mesh/profile.json`, or with `--profile PATH` elsewhere; `--profile none` keeps nothing. Copies of
+unsaved work go to the folder `recovery` beside it; after a crash the next start offers them.
 `i7mesh --help` lists all options.
 
 First steps:
@@ -42,19 +43,25 @@ First steps:
 | Maximize a pane and back | tap Space over it |
 | Select, move, rotate, scale | Q, W, E, R |
 | Objects, vertices, edges, faces | F8, F9, F10, F11 |
-| Whole edge loops, whole shells | double click; Shift + double click across a quad: the ring |
+| Whole edge loops, whole shells | double click |
+| Part of a loop, ring or row of faces | click one end, Shift + double click the other; a direct neighbor gives all of it |
+| Rim of a hole or a cap | pick one edge of it, Select > Rim |
+| Drill, join, intersect | select the target, Shift + click the others, Mesh > Boolean |
 | Frame the selection, everything | F, A over a pane |
 | Extrude, bevel | Ctrl+E, Ctrl+B |
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z |
 | Keep a menu open | the dashed line at its top |
-| See and change the keys | Window > Keyboard Shortcuts |
+| See and change the keys | Window > Hotkey Editor |
+| Colors, size, mouse, snapping, units | Window > Preferences |
+| Options of a shelf or tool button | double click or right click, also while it is disabled |
 
 Numbers take units, fractions and sums, and changes of the old value: `25 mm`, `1/8 in`, `1 ft 6 in`,
 `50 mm - 1/8 in`, `+=5 mm`, `*=2`.
 
 ### Windows 10
 
-`scripts/package-windows.sh` cross-compiles a zip with `i7mesh.exe` from Linux. It needs mingw-w64 and `zip`.
+`scripts/package-windows.sh` cross-compiles a zip with `i7mesh.exe` from Linux. It needs mingw-w64, `zip` and Python,
+and puts the licenses of the libraries into the zip.
 If the program does not start, see `%TEMP%\i7mesh-error.log`.
 
 ## Feedback

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 mesh-core.workspace = true
 mesh-topology.workspace = true
+manifold-rust.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

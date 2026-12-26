@@ -3,17 +3,21 @@
 
 mod adjacency;
 mod mesh;
+mod rim;
+mod row;
 mod triangulate;
 mod validate;
 mod walk;
 
 pub use adjacency::{Adjacency, EdgeUse};
 pub use mesh::{Corner, Edge, Face, IdMarks, PolyMesh, Vertex};
+pub use rim::rim;
+pub use row::{Span, face_loops, grow_row, row_between, row_seeds, shrink_row, vertex_loops};
 pub use triangulate::triangulate_face;
 pub use validate::{Issue, IssueKind, MeshStats};
 pub use walk::{
-    Convert, Ring, Walk, boundary_edges, convert, edge_loop, edge_ring, grow, perimeter_edges, ring_quads, shell_faces,
-    shortest_path, shrink, support, vertices_of,
+    Convert, EdgePath, Ring, Walk, boundary_edges, convert, edge_loop, edge_path, edge_ring, grow, perimeter_edges, ring_quads,
+    shell_faces, shortest_path, shrink, support, vertices_of,
 };
 
 use mesh_core::{ComponentId, EdgeId, FaceId, VertexId};

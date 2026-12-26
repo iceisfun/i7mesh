@@ -284,12 +284,12 @@ fn keys_are_looked_up_and_changed() {
     assert!(app.find("dialog.shortcuts.keys.W").is_none());
     assert_eq!(app.ui().tool, "tool.select", "typing the search ran nothing");
 
-    app.click("dialog.shortcuts.change.E");
+    app.click("dialog.shortcuts.keys.E");
     app.key("W", &[]);
     let asked = app.widget("dialog.shortcuts.capture").label;
     assert!(asked.contains("Move"), "{asked}");
     app.click("dialog.shortcuts.keep");
-    app.click("dialog.shortcuts.change.E");
+    app.click("dialog.shortcuts.keys.E");
     app.key("K", &["ctrl"]);
     app.click("dialog.shortcuts.close");
     app.key("E", &[]);
@@ -403,9 +403,9 @@ fn layouts_palettes_and_preferences_survive_a_restart() {
     app.run("view.toggle", json!({"what": "xray", "pane": "persp"}));
     app.run("window.tear_off", json!({"menu": "mesh"}));
     app.run("window.preferences", json!({}));
-    app.enter("options.preferences.set.field.handle_size", "120");
-    app.click("options.preferences.set.apply");
-    app.click("options.preferences.set.close");
+    app.click("dialog.preferences.category.manipulators");
+    app.enter("dialog.preferences.field.handle_size", "120");
+    app.click("dialog.preferences.close");
     app.run("display.grid", json!({"major_every": 0.02}));
     wait(&mut app, 0.1);
     let profile = app.0.shell().profile();
@@ -445,6 +445,7 @@ fn every_control_has_one_id_and_disabled_ones_a_reason() {
     let mut app = boxes();
     app.run("window.options", json!({"command": "create.torus"}));
     app.run("window.shortcuts", json!({}));
+    app.run("window.preferences", json!({"page": "viewport"}));
     app.run("window.tear_off", json!({"menu": "edit_mesh"}));
     app.run("window.hotbox", json!({}));
     let all: Vec<mesh_control::WidgetDto> = app.get("ui.widgets", json!({}));

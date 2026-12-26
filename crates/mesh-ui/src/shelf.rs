@@ -195,10 +195,10 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
             for (i, b) in buttons.iter().enumerate() {
                 let call = CommandCall { params: b.params.clone(), ..CommandCall::new(&b.command) };
                 let face = Face::IconAndText(&b.command, &b.text);
-                let r = command_button(shell, ui, &format!("shelf.{active}.{i}"), face, &call, BUTTON);
+                let r = command_button(shell, ui, &format!("shelf.{active}.{i}"), face, &call, BUTTON, true);
                 if !b.params.is_empty() {
                     // Pinned settings are easy to forget; the dot says so.
-                    ui.painter().circle_filled(r.rect.right_top() + egui::vec2(-6.0, 6.0), 2.5, theme::ACCENT);
+                    ui.painter().circle_filled(r.rect.right_top() + egui::vec2(-6.0, 6.0), 2.5, theme::of(ui.ctx()).accent);
                 }
                 r.context_menu(|ui| context(shell, ui, i, b));
             }
@@ -211,14 +211,13 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
     shell.shelf_rect = Some(rect);
     widgets::mark(ui.ctx(), ui.layer_id(), "shelf", "Shelf", "panel", rect, active.into());
     if shell.shelf_drag.is_some() {
-        ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, theme::of(ui.ctx()).accent), egui::StrokeKind::Inside);
     }
 }
 
 fn context(shell: &mut Shell, ui: &mut Ui, index: usize, b: &ShelfButton) {
     let spec = shell.registry().get(&b.command).copied();
     let has_options = spec.is_some_and(|s| s.has_options());
-    let ready = spec.is_some_and(|s| (s.support)().is_ready());
     let pinned = spec.is_some_and(|s| s.params.iter().any(|p| p.option && b.params.contains_key(p.name)));
     let no_options = (!has_options).then_some("This command has no options");
     let entry = |ui: &mut Ui, id: &str, text: &str, reason: Option<&str>| {
@@ -227,15 +226,16 @@ fn context(shell: &mut Shell, ui: &mut Ui, index: usize, b: &ShelfButton) {
         r.help(reason.unwrap_or(text)).clicked()
     };
     let on_this = |command: &str| CommandCall::new(command).with("index", index);
-    if entry(ui, "options", "Options...", no_options.or((!ready).then_some("Not implemented yet"))) {
+    let unknown = spec.is_none().then_some("This command is not installed");
+    if entry(ui, "options", "Options...", unknown) {
         shell.dispatch(&CommandCall::new("window.options").with("command", b.command.as_str())).ok();
     }
     let text = if pinned { "Use Current Defaults" } else { "Pin Current Settings" };
     if entry(ui, "pin", text, no_options) {
         shell.dispatch(&on_this("shelf.pin").with("pinned", !pinned)).ok();
     }
-    if entry(ui, "shortcut", "Assign Shortcut...", spec.is_none().then_some("This command is not installed")) {
-        shell.capture_shortcut(&b.command, b.params.clone(), None);
+    if entry(ui, "shortcut", "Assign Shortcut...", unknown) {
+        shell.capture_shortcut(&b.command, b.params.clone());
     }
     ui.separator();
     if entry(ui, "left", "Move Left", (index == 0).then_some("It is the first one")) {

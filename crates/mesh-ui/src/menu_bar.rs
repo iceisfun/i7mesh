@@ -136,7 +136,7 @@ fn recent_files(shell: &mut Shell, ui: &mut Ui, prefix: &str) {
         ui.weak("No files yet");
     }
     let reason = shell.availability("file.open", &Map::new()).reason;
-    for (i, path) in shell.recent.clone().into_iter().enumerate() {
+    for (i, path) in shell.recent.clone().into_iter().take(shell.prefs.recent_limit as usize).enumerate() {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let r = ui.add_enabled(reason.is_none(), Button::new(&name).min_size(egui::vec2(MENU_WIDTH, 0.0)));
         let r = r.tag_with(format!("{prefix}item.recent.{i}"), &name, "button", reason.as_deref(), Value::Null);
@@ -164,7 +164,6 @@ fn saved_sets(shell: &mut Shell, ui: &mut Ui, prefix: &str) {
 fn show_item(shell: &mut Shell, ui: &mut Ui, item: &Item, prefix: &str, extra: &Map<String, Value>) {
     let reason = item.reason.as_deref();
     let command = item.call.command.as_str();
-    let planned = shell.registry().get(command).and_then(|s| (s.support)().reason());
     ui.horizontal(|ui| {
         let width = ui.available_width() - if item.options { 24.0 } else { 0.0 };
         let button = Button::new(item.label.as_str()).selected(item.checked == Some(true)).min_size(egui::vec2(width, 0.0));
@@ -172,11 +171,17 @@ fn show_item(shell: &mut Shell, ui: &mut Ui, item: &Item, prefix: &str, extra: &
         let value = item.checked.map_or(Value::Null, Into::into);
         let r = ui.add_enabled(reason.is_none(), button);
         let r = r.tag_with(format!("{prefix}item.{}", item.key), item.label.as_str(), "button", reason, value);
-        let r = r.help(reason.unwrap_or(item.help));
+        let help = crate::keymap::with_keys(item.help, &item.keys);
+        let r = r.help(reason.unwrap_or(&help));
+        let ordered = shell.help_with_order(command, item.help);
         let r = match reason {
             Some(why) => r.on_disabled_hover_text(why),
+            None if ordered != item.help => r.on_hover_text(ordered),
             None => r,
         };
+        if ui.rect_contains_pointer(ui.max_rect().with_max_y(r.rect.bottom()).with_min_y(r.rect.top())) {
+            shell.points_at(command);
+        }
         if r.contains_pointer() && ui.input(|i| i.pointer.button_pressed(PointerButton::Middle)) {
             let mut call = item.call.clone();
             call.params.retain(|k, _| !extra.contains_key(k));
@@ -186,20 +191,13 @@ fn show_item(shell: &mut Shell, ui: &mut Ui, item: &Item, prefix: &str, extra: &
             item.run(shell);
         }
         if item.options {
-            // A missing selection does not stop anyone from looking at the options.
-            let ready = planned.is_none();
-            let r = ui.add_enabled(ready, Button::new("").frame_when_inactive(false).min_size(egui::vec2(18.0, 18.0)));
+            // Also of a command that cannot run now: the window says why.
+            let r = ui.add(Button::new("").frame_when_inactive(false).min_size(egui::vec2(18.0, 18.0)));
             // Drawn, because the fonts have no hollow square.
-            let color = ui.style().interact(&r).fg_stroke.color.gamma_multiply(if ready { 0.9 } else { 0.35 });
+            let color = ui.style().interact(&r).fg_stroke.color.gamma_multiply(0.9);
             let square = Rect::from_center_size(r.rect.center(), egui::Vec2::splat(9.0));
             ui.painter().rect_stroke(square, 1.0, Stroke::new(1.0, color), StrokeKind::Middle);
-            let r = r.tag_with(
-                format!("{prefix}option.{command}"),
-                format!("{} Options", item.label),
-                "button",
-                planned,
-                Value::Null,
-            );
+            let r = r.tag(format!("{prefix}option.{command}"), format!("{} Options", item.label), "button");
             if r.help(&format!("Options of {}", item.label)).clicked() {
                 shell.open_options(command);
             }
@@ -221,7 +219,7 @@ pub(crate) fn drag_to_shelf(shell: &mut Shell, ctx: &Context) {
     if down {
         if let Some(pos) = pos {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("shelf drag")));
-            let color = if over { crate::theme::ACCENT } else { egui::Color32::from_gray(200) };
+            let color = if over { crate::theme::of(ctx).accent } else { crate::theme::of(ctx).text };
             let font = egui::FontId::proportional(13.0);
             painter.text(pos + egui::vec2(14.0, 8.0), egui::Align2::LEFT_TOP, format!("+ {}", drag.label), font, color);
         }

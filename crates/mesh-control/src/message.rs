@@ -221,6 +221,10 @@ pub struct PointerParams {
     pub modifiers: Vec<Modifier>,
     /// Moves of a drag; 10 when 0.
     pub steps: u32,
+    /// Seconds to wait before a press. Long enough by default that it never makes a double click with
+    /// the click before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

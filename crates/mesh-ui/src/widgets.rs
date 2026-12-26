@@ -12,14 +12,20 @@
 //!   and `hotbox`; `palette.<menu>.x` closes one
 //! - `mark.<command>` with `:<value>`: the entries of a held right button; `hotbox.view.<preset>`,
 //!   `hotbox.layout.<layout>`, `hotbox.recent.<n>`
-//! - `tool.<name>`, `tool.layout.<layout>`
+//! - `tool.<name>`, `tool.layout.<layout>`, `tool.context.<action>`
 //! - `shelf`, `shelf.tab.<n>`, `shelf.<n>.<m>`, `shelf.context.<action>`
 //! - `outliner.<path>` and `.visible`, `.expand`, `.name` (while renaming); `panel.outliner.filter`
 //! - `channel.<tx..pz>`, `channel.input.<param>`, both with `.scrub` for the label; `channel.name`
-//! - `pane.<id>`, `pane.<id>.menu...`, `pane.<id>.item...`, `pane.<id>.gizmo.<handle>`; `divider.<n>`
+//! - `pane.<id>`, `pane.<id>.menu...`, `pane.<id>.item...`, `pane.<id>.gizmo.<handle>`;
+//!   `pane.<id>.target` while a command is pointed at that changes the mesh selected first; `divider.<n>`
 //! - `options.<command>` and `.field.<param>` (with `.scrub`), `.create`, `.apply`, `.close`, `.reset`,
 //!   `.save`, `.error`, `.target`
 //! - `dialog.<name>` and `.<control>`
+//! - `dialog.preferences` with `.category.<page>`, `.field.<param>` (`grid.`, `obj.`, `stl.` and `scene.`
+//!   before the parameters of other commands), `.default.<param>`, `.run.<command>`
+//! - `dialog.shortcuts` with `.category.<menu>`; `.entry.<command>`, `.add.<command>` and
+//!   `.reset.<command>`, with `:<value>` for fixed parameters; `.keys.<keys>` and `.remove.<keys>`;
+//!   while a key is asked for `.capture`, `.on.<press|tap|hold>`, `.replace` and `.keep`
 //! - `status.message`, `status.help`, `status.tool`, `status.selection`, `status.document`,
 //!   `status.mode.<mode>`, `status.snap.<kind>`
 
@@ -157,7 +163,8 @@ impl Tag for Response {
                 label,
                 kind: kind.into(),
                 rect: rect_dto(self.interact_rect),
-                enabled: self.enabled(),
+                // Some disabled buttons still take clicks, to say why or to open their options.
+                enabled: self.enabled() && reason.is_none(),
                 reason: reason.map(str::to_owned),
                 covered_by: None,
                 value,
@@ -177,6 +184,23 @@ impl Tag for Response {
 /// The egui id behind a [`commit_field`], for giving it the keyboard.
 pub(crate) fn field_id(id: &str) -> Id {
     Id::unique(("field", id))
+}
+
+/// Splits what is left of a window into a list on the left and the rest, and leaves room for a row of buttons below.
+/// The size never depends on what is inside, so the window does not grow by itself.
+pub(crate) fn split(ui: &mut egui::Ui, left: f32) -> (egui::Ui, egui::Ui) {
+    let foot = ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y + 16.0;
+    let size = egui::vec2(ui.available_width(), (ui.available_height() - foot).max(80.0));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let x = rect.left() + left;
+    ui.painter().vline(x, rect.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+    let mut part = |name: &str, rect: egui::Rect| {
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let mut part = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(rect).layout(layout));
+        part.shrink_clip_rect(rect);
+        part
+    };
+    (part("left", rect.with_max_x(x - 6.0)), part("right", rect.with_min_x(x + 8.0)))
 }
 
 /// Gives the scroll bar a place of its own when there is one. The usual kind lies over the contents

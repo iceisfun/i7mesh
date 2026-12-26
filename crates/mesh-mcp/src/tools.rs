@@ -284,7 +284,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "click_widget",
         description: "Click a control by its id from find_widgets, such as menu.create, then item.create.box. A disabled one is an \
-            error with the reason.",
+            error with the reason. A double click on a shelf or tool button opens its options, also while it is disabled.",
         read_only: false,
         schema: || {
             object(
@@ -415,7 +415,8 @@ pub(crate) const TOOLS: &[Tool] = &[
                     "to": place("End of a drag"),
                     "button": {"enum": ["left", "middle", "right"]},
                     "modifiers": modifiers(),
-                    "steps": {"type": "integer", "description": "Moves of a drag, 10 by default"}
+                    "steps": {"type": "integer", "description": "Moves of a drag, 10 by default"},
+                    "pause": {"type": "number", "description": "Seconds before a press; by default long enough not to make a double click with the click before"}
                 }),
                 &["action"],
             )

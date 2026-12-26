@@ -99,7 +99,7 @@ fn channels(shell: &mut Shell, ui: &mut Ui, node: &Node, all: &[Transform]) {
             let mixed = of_all.iter().any(|r| format(kind, unit, r[i].3) != text);
             let id = format!("channel.{id}");
             let group = i / 3;
-            let axis = if group == 3 { None } else { Some(theme::AXES[i % 3]) };
+            let axis = if group == 3 { None } else { Some(theme::of(ui.ctx()).axes[i % 3]) };
             let call = |value: String| {
                 CommandCall::new("transform.edit_channel").with("channel", id["channel.".len()..].to_owned()).with("value", value)
             };
@@ -116,7 +116,7 @@ fn channels(shell: &mut Shell, ui: &mut Ui, node: &Node, all: &[Transform]) {
             ui.horizontal(|ui| {
                 shell.value_field(ui, &id, label, &text, FIELD, call);
                 if mixed {
-                    let r = ui.label(RichText::new("~").color(theme::ACCENT));
+                    let r = ui.label(RichText::new("~").color(theme::of(ui.ctx()).accent));
                     let r = r.tag(format!("{id}.mixed"), "Values differ", "label");
                     r.help("The selected objects differ here; the field shows the last one. Type += to change all by an amount");
                 }

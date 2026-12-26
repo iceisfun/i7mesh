@@ -31,27 +31,39 @@ pub(super) const COMMANDS: &[DocCommand] = &[
         |s, _| separate(s),
     ),
     edit(
-        doc("mesh.boolean_union", "Union", "Join closed meshes into one solid")
-            .needs(Needs::Meshes(2))
-            .params(KEEP)
-            .repeatable()
-            .support(|| support(Op::Boolean)),
+        doc(
+            "mesh.boolean_union",
+            "Union",
+            "Join closed meshes into one solid. The first selected is the target: it keeps its name, pivot and ids",
+        )
+        .needs(Needs::Meshes(2))
+        .params(KEEP)
+        .repeatable()
+        .support(|| support(Op::Boolean)),
         |s, p| boolean(s, p, BooleanKind::Union, "Union"),
     ),
     edit(
-        doc("mesh.boolean_difference", "Difference", "Cut the later selected meshes out of the first")
-            .needs(Needs::Meshes(2))
-            .params(KEEP)
-            .repeatable()
-            .support(|| support(Op::Boolean)),
+        doc(
+            "mesh.boolean_difference",
+            "Difference",
+            "Cut the later selected meshes out of the first selected, which is the target",
+        )
+        .needs(Needs::Meshes(2))
+        .params(KEEP)
+        .repeatable()
+        .support(|| support(Op::Boolean)),
         |s, p| boolean(s, p, BooleanKind::Difference, "Difference"),
     ),
     edit(
-        doc("mesh.boolean_intersection", "Intersection", "Keep what the selected meshes share")
-            .needs(Needs::Meshes(2))
-            .params(KEEP)
-            .repeatable()
-            .support(|| support(Op::Boolean)),
+        doc(
+            "mesh.boolean_intersection",
+            "Intersection",
+            "Keep what closed meshes share. The first selected is the target: it keeps its name, pivot and ids",
+        )
+        .needs(Needs::Meshes(2))
+        .params(KEEP)
+        .repeatable()
+        .support(|| support(Op::Boolean)),
         |s, p| boolean(s, p, BooleanKind::Intersection, "Intersection"),
     ),
     edit(
@@ -64,13 +76,16 @@ pub(super) const COMMANDS: &[DocCommand] = &[
     ),
 ];
 
-/// The selected meshes in picking order with the matrix that carries each into the first one.
-fn operands(s: &DocState) -> Result<Vec<(NodeId, Arc<PolyMesh>, DAffine3)>, CommandError> {
+/// The selected meshes in picking order with the matrix that carries each into the first one. With `keep` only the
+/// first one is changed and the others may be locked.
+fn operands(s: &DocState, keep: bool) -> Result<Vec<(NodeId, Arc<PolyMesh>, DAffine3)>, CommandError> {
     let mut out: Vec<(NodeId, Arc<PolyMesh>, DAffine3)> = Vec::new();
     let mut home = DAffine3::IDENTITY;
     for n in s.selection.objects() {
         let Some(mesh) = s.doc.mesh_of(*n) else { continue };
-        s.doc.require_unlocked(*n)?;
+        if out.is_empty() || !keep {
+            s.doc.require_unlocked(*n)?;
+        }
         let world = s.doc.world_matrix(*n);
         if out.is_empty() {
             if world.matrix3.determinant() == 0.0 {
@@ -111,7 +126,7 @@ fn absorb(doc: &mut Document, into: NodeId, gone: &[NodeId]) -> Result<(), Comma
 }
 
 fn combine(s: &mut DocState) -> Result<CommandOutcome, CommandError> {
-    let parts = operands(s)?;
+    let parts = operands(s, false)?;
     let list: Vec<(&PolyMesh, DAffine3)> = parts.iter().map(|(_, m, t)| (m.as_ref(), *t)).collect();
     let (mesh, maps) = ops::combine(&list)?;
     let into = parts[0].0;
@@ -125,24 +140,66 @@ fn combine(s: &mut DocState) -> Result<CommandOutcome, CommandError> {
     Ok(CommandOutcome::message(format!("Combine {} into {}", objects(parts.len()), s.doc.require(into)?.name)))
 }
 
+/// A message about a boolean with the names of the objects.
+fn with_names(text: &str, first: &str, second: &str) -> String {
+    let words = [
+        ("he first mesh", format!("'{first}'")),
+        ("he second mesh", format!("'{second}'")),
+        ("he meshes", format!("'{first}' and '{second}'")),
+    ];
+    words.iter().fold(text.to_owned(), |t, (old, new)| t.replace(&format!("T{old}"), new).replace(&format!("t{old}"), new))
+}
+
+/// The first selected mesh is the target; the others are applied to it one after the other.
 fn boolean(s: &mut DocState, p: &Params, kind: BooleanKind, what: &str) -> Result<CommandOutcome, CommandError> {
-    let parts = operands(s)?;
-    let mut mesh = (*parts[0].1).clone();
-    for (_, other, to_first) in &parts[1..] {
-        mesh = ops::boolean(&mesh, other, to_first, kind)?;
+    let keep = p.flag("keep");
+    let parts = operands(s, keep)?;
+    let names = parts.iter().map(|p| Ok(s.doc.require(p.0)?.name.clone())).collect::<Result<Vec<_>, CommandError>>()?;
+    // All of them first: with several cutters it matters which one is meant.
+    for ((_, mesh, _), name) in parts.iter().zip(&names) {
+        if let Some(d) = ops::not_solid(mesh) {
+            return Err(CommandError::Failed(format!("'{name}' {}", d.message)));
+        }
     }
-    if mesh.is_empty() {
-        return Err(CommandError::Failed(format!("{what} would leave nothing")));
+    let mut mesh = (*parts[0].1).clone();
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    for ((_, other, to_first), name) in parts[1..].iter().zip(&names[1..]) {
+        let named = |text: &str| with_names(text, &names[0], name);
+        let out = ops::boolean(&mesh, other, to_first, kind).map_err(|e| CommandError::Failed(named(&e.to_string())))?;
+        notes.extend(out.diagnostics.into_iter().map(|d| ops::Diagnostic { message: named(&d.message), ..d }));
+        mesh = out.mesh;
+        steps.push((out.maps, mesh.clone()));
     }
     let into = parts[0].0;
-    // The kernel does not say what became of the components, so sets cannot keep them.
-    s.doc.follow_in_sets(|n, c| if n == into { Vec::new() } else { vec![SelectionItem::component(n, c)] });
-    give_mesh(&mut s.doc, into, mesh)?;
-    if !p.flag("keep") {
-        absorb(&mut s.doc, into, &parts[1..].iter().map(|p| p.0).collect::<Vec<_>>())?;
+    // Operand i comes in at step i - 1 and is part of the target from then on. One that is kept is what it was, and
+    // sets go on meaning that one.
+    s.doc.follow_in_sets(|n, c| match parts.iter().position(|p| p.0 == n).filter(|i| *i == 0 || !keep) {
+        Some(i) => {
+            let mut now = vec![c];
+            for (k, (maps, mesh)) in steps.iter().enumerate().skip(i.saturating_sub(1)) {
+                let map = &maps[usize::from(i > 0 && k == i - 1)];
+                now = now.into_iter().flat_map(|c| map.resolve(c, mesh)).collect();
+            }
+            now.into_iter().map(|c| SelectionItem::component(into, c)).collect()
+        }
+        None => vec![SelectionItem::component(n, c)],
+    });
+    let gone: Vec<NodeId> = if keep { Vec::new() } else { parts[1..].iter().map(|p| p.0).collect() };
+    let shape = s.doc.require(into)?.shape();
+    if shape.is_some_and(|x| s.doc.users_of(x).any(|u| u.id != into && !gone.contains(&u.id))) {
+        notes.push(note(format!("'{}' no longer shares its shape", names[0])));
     }
+    give_mesh(&mut s.doc, into, mesh)?;
+    absorb(&mut s.doc, into, &gone)?;
     s.selection = Selection::of_objects([into]);
-    Ok(CommandOutcome::message(format!("{what} in {}", s.doc.require(into)?.name)))
+    let mut others = names[1..].iter().take(3).cloned().collect::<Vec<_>>();
+    if names.len() > 4 {
+        others.push(format!("{} more", names.len() - 4));
+    }
+    let word = if kind == BooleanKind::Difference { "minus" } else { "with" };
+    let message = format!("{what}: {} {word} {}", names[0], others.join(", "));
+    Ok(CommandOutcome { notes, ..CommandOutcome::message(message) })
 }
 
 /// A new sibling right after `n`, in the same place and with the same pivot, showing `mesh`.

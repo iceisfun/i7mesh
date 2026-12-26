@@ -2,12 +2,14 @@ use super::{ANY_COMPONENT, Action, DocCommand, EDGES, FACES, doc, edges_of, face
 use crate::{
     CommandError, CommandOutcome, DocState, Needs, ParamSpec, Params, SelectMode, SelectOp, Selection, SelectionItem, Targets,
 };
-use mesh_core::{ComponentId, ComponentKind, NodeId};
+use mesh_core::{ComponentId, ComponentKind, EdgeId, NodeId};
 use mesh_topology::{self as topo, PolyMesh, TopoError, Walk, support};
+use std::collections::HashSet;
 
 pub(super) const OPS: &[&str] = &["replace", "add", "remove", "toggle"];
 const MODES: &[&str] = &["object", "vertex", "edge", "face"];
 const KINDS: &[&str] = &["vertex", "edge", "face"];
+const EDGES_FACES: &[ComponentKind] = &[ComponentKind::Edge, ComponentKind::Face];
 
 pub(crate) const COMMANDS: &[DocCommand] = &[
     pick(
@@ -89,22 +91,83 @@ pub(crate) const COMMANDS: &[DocCommand] = &[
         |s, _| map_components(s, "Shrink selection", topo::shrink),
     ),
     pick(
-        doc("select.edge_loop", "Edge Loop", "Extend each selected edge to its loop")
-            .needs(Needs::Components(EDGES, 1))
+        doc("select.edge_loop", "Edge Loop", "Extend each selected edge to its loop, or a border edge to its border")
+            .needs(Needs::Components(ANY_COMPONENT, 1))
             .support(|| support(Walk::EdgeLoop)),
-        |s, _| map_components(s, "Edge loop", |m, set| each(edges_of(set), |e| topo::edge_loop(m, e))),
+        |s, _| map_components(s, "Edge loop", |m, set| each(edges_at(m, set)?, |e| topo::edge_loop(m, e))),
     ),
     pick(
         doc("select.edge_ring", "Edge Ring", "Extend each selected edge to its ring")
-            .needs(Needs::Components(EDGES, 1))
+            .needs(Needs::Components(ANY_COMPONENT, 1))
             .support(|| support(Walk::EdgeRing)),
-        |s, _| map_components(s, "Edge ring", |m, set| each(edges_of(set), |e| topo::edge_ring(m, e))),
+        |s, _| map_components(s, "Edge ring", |m, set| each(edges_at(m, set)?, |e| topo::edge_ring(m, e))),
+    ),
+    pick(
+        doc("select.face_loop", "Face Loop", "Select the row of four-sided faces through two neighbouring faces")
+            .needs(Needs::Components(EDGES_FACES, 1))
+            .support(|| support(Walk::Row)),
+        |s, _| {
+            map_components(s, "Face loop", |m, set| {
+                let row = topo::face_loops(m, &topo::row_seeds(m, set)?)?;
+                if row.is_empty() {
+                    return Err(TopoError::NoResult("There is no four-sided face here for a row to go through".into()));
+                }
+                Ok(row.into_iter().map(ComponentId::from).collect())
+            })
+        },
+    ),
+    pick(
+        doc("select.vertex_loop", "Vertex Loop", "Select the vertices of the loop through two neighbouring vertices")
+            .needs(Needs::Components(super::VERTS_EDGES, 1))
+            .support(|| support(Walk::Row)),
+        |s, _| {
+            map_components(s, "Vertex loop", |m, set| {
+                let row = topo::vertex_loops(m, &topo::row_seeds(m, set)?)?;
+                Ok(row.into_iter().map(ComponentId::from).collect())
+            })
+        },
+    ),
+    pick(
+        doc("select.loop_between", "Part of Loop", "Select what lies between two components on their loop, ring or row")
+            .needs(Needs::Components(ANY_COMPONENT, 2))
+            .support(|| support(Walk::Row)),
+        |s, _| {
+            map_components(s, "Part of loop", |m, set| match *set {
+                [a, b] => match topo::row_between(m, a, b)? {
+                    // Neighbours have nothing between them.
+                    Some(span) if span.whole => Ok(vec![a, b]),
+                    Some(span) => Ok(span.items),
+                    None => Err(TopoError::NoResult("The two are not on a common loop, ring or row".into())),
+                },
+                _ => Err(TopoError::NoResult("Select exactly two components of one mesh".into())),
+            })
+        },
+    ),
+    pick(
+        doc("select.grow_loop", "Grow Along Loop", "Add the next edge at both ends, or the next face or vertex of a row")
+            .needs(Needs::Components(ANY_COMPONENT, 1))
+            .support(|| support(Walk::Row))
+            .repeatable(),
+        |s, _| map_components(s, "Grow along loop", topo::grow_row),
+    ),
+    pick(
+        doc("select.shrink_loop", "Shrink Along Loop", "Remove the last edge, face or vertex at both ends of a row")
+            .needs(Needs::Components(ANY_COMPONENT, 1))
+            .support(|| support(Walk::Row))
+            .repeatable(),
+        |s, _| map_components(s, "Shrink along loop", topo::shrink_row),
     ),
     pick(
         doc("select.border", "Border", "Extend each selected open edge to its whole border")
             .needs(Needs::Components(EDGES, 1))
             .support(|| support(Walk::Boundary)),
         |s, _| map_components(s, "Border", |m, set| each(edges_of(set), |e| topo::boundary_edges(m, e))),
+    ),
+    pick(
+        doc("select.rim", "Rim", "Extend each selected edge to the rim of the hole or flat end that it lies on")
+            .needs(Needs::Components(EDGES, 1))
+            .support(|| support(Walk::Perimeter)),
+        |s, _| map_components(s, "Rim", |m, set| each(edges_of(set), |e| topo::rim(m, e))),
     ),
     pick(
         doc("select.shell", "Shell", "Extend the selected faces to their connected shells")
@@ -159,15 +222,28 @@ pub(crate) const COMMANDS: &[DocCommand] = &[
     },
 ];
 
-fn each<A, B: Into<ComponentId>>(
+/// What `f` finds for every seed. A seed that an earlier one has found leads to nothing new.
+fn each<A: Copy + Into<ComponentId>, B: Into<ComponentId>>(
     seeds: Vec<A>,
     f: impl Fn(A) -> Result<Vec<B>, TopoError>,
 ) -> Result<Vec<ComponentId>, TopoError> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for s in seeds {
-        out.extend(f(s)?.into_iter().map(Into::into));
+        if !seen.contains(&s.into()) {
+            out.extend(f(s)?.into_iter().map(Into::into).filter(|c| seen.insert(*c)));
+        }
     }
     Ok(out)
+}
+
+/// The selected edges, and all edges of selected vertices and faces.
+fn edges_at(m: &PolyMesh, set: &[ComponentId]) -> Result<Vec<EdgeId>, TopoError> {
+    let (mut edges, others): (Vec<_>, Vec<_>) = set.iter().copied().partition(|c| c.kind() == ComponentKind::Edge);
+    if !others.is_empty() {
+        edges.extend(topo::convert(m, &others, ComponentKind::Edge, topo::Convert::Touched)?);
+    }
+    Ok(edges_of(&edges))
 }
 
 /// Replaces the selected components of every mesh by what `f` returns for them; the mode follows.
@@ -233,12 +309,19 @@ fn set(s: &mut DocState, p: &Params) -> Result<CommandOutcome, CommandError> {
     if let Some(m) = mode {
         s.selection.set_mode(m);
     }
-    let n = items.len();
+    let (n, last) = (items.len(), items.last().copied());
     s.selection.apply(op, items);
+    let verb = match op {
+        SelectOp::Replace | SelectOp::Add => "Select",
+        SelectOp::Remove => "Deselect",
+        SelectOp::Toggle if n > 1 => "Toggle",
+        SelectOp::Toggle if last.is_some_and(|i| s.selection.contains(i)) => "Select",
+        SelectOp::Toggle => "Deselect",
+    };
     Ok(CommandOutcome::message(match n {
         0 => "Nothing selected".to_owned(),
-        1 => "Select 1 item".to_owned(),
-        n => format!("Select {n} items"),
+        1 => format!("{verb} 1 item"),
+        n => format!("{verb} {n} items"),
     }))
 }
 

@@ -185,6 +185,12 @@ impl Engine {
         *self = Engine { options, revision, saved, ..Engine::new(doc) };
     }
 
+    /// Like [`Engine::load_document`], for content that is in no file yet: it counts as changed.
+    pub fn load_unsaved(&mut self, doc: Document) {
+        self.load_document(doc, false);
+        self.pristine = Document::new();
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.state.doc.clone());
     }
@@ -471,6 +477,11 @@ impl Engine {
         self.undo.push(e);
         self.revision += 1;
         Ok(CommandOutcome::message(message))
+    }
+
+    /// Whether undoing the newest step gives back `earlier`, and changes anything.
+    pub fn undo_restores(&self, earlier: &Document) -> bool {
+        self.undo.last().is_some_and(|e| e.before.doc.same_as(earlier) && !self.state.doc.same_as(earlier))
     }
 
     /// Oldest first, undone entries at the end.

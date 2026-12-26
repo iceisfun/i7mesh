@@ -31,6 +31,12 @@ fn dense_mesh() {
     time("triangulate", &mut || triangulate_faces(&m, &[]).unwrap().mesh.faces().len());
     time("smooth", &mut || subdivide(&m, 1).unwrap().mesh.faces().len());
     time("smooth again", &mut || subdivide(&m, 1).unwrap().mesh.faces().len());
+    let by = mesh_core::DAffine3::from_translation(mesh_core::DVec3::new(0.4, 0.3, 0.2));
+    time("union of two spheres", &mut || boolean(&m, &m, &by, BooleanKind::Union).unwrap().mesh.faces().len());
+    let pin = Primitive::Cylinder { radius: 0.2, height: 3.0, segments: 64, sub_height: 1, cap_rings: 1 }.build().unwrap();
+    let here = mesh_core::DAffine3::IDENTITY;
+    time("drill a sphere", &mut || boolean(&m, &pin, &here, BooleanKind::Difference).unwrap().mesh.faces().len());
+    time("union with a copy in place", &mut || boolean(&m, &m, &here, BooleanKind::Union).unwrap().mesh.faces().len());
     let disc = Primitive::Disc { radius: 1.0, segments: 500 }.build().unwrap();
     time("triangulate a 500-gon", &mut || triangulate_faces(&disc, &[]).unwrap().mesh.faces().len());
 }

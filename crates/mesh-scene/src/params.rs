@@ -309,11 +309,29 @@ impl OptionStore {
     pub fn get(&self, command: &str) -> Option<&Map<String, Value>> {
         self.0.get(command)
     }
-    /// Keeps only values that are options of the command.
+    /// Keeps only values that are options of the command, and beside them the saved ones that no
+    /// parameter has the name of: they may belong to a newer version.
     pub fn save(&mut self, command: &str, specs: &[ParamSpec], params: &Params) {
         let keep = |k: &str| specs.iter().any(|s| s.option && s.name == k);
-        let map = params.0.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-        self.0.insert(command.to_owned(), map);
+        let map = self.0.entry(command.to_owned()).or_default();
+        map.retain(|k, _| specs.iter().all(|s| s.name != k));
+        map.extend(params.0.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (k.clone(), v.clone())));
+    }
+    /// Replaces the saved values of a command as they are.
+    pub fn put(&mut self, command: &str, values: Map<String, Value>) {
+        self.0.insert(command.to_owned(), values);
+    }
+    /// Drops saved values that the table of the command no longer allows and says which. Values with an
+    /// unknown name stay: they do no harm and may belong to a newer version.
+    pub fn drop_invalid(&mut self, command: &str, specs: &[ParamSpec]) -> Vec<CommandError> {
+        let mut bad = Vec::new();
+        if let Some(map) = self.0.get_mut(command) {
+            map.retain(|k, v| {
+                let Some(s) = specs.iter().find(|s| s.name == k) else { return true };
+                s.canonical(v, LengthUnit::default()).map_err(|e| bad.push(e)).is_ok()
+            });
+        }
+        bad
     }
     /// Back to factory defaults.
     pub fn reset(&mut self, command: &str) {
@@ -380,6 +398,9 @@ mod tests {
         let mut store = OptionStore::default();
         store.save("c", SPECS, &resolve(json!({"width": 0.5, "name": "n"})).unwrap());
         assert!(store.get("c").unwrap().get("name").is_none());
+        store.0.get_mut("c").unwrap().insert("future".into(), json!(1));
+        store.save("c", SPECS, &resolve(json!({"width": 0.5})).unwrap());
+        assert_eq!(store.get("c").unwrap()["future"], 1);
         let p = Params::resolve(SPECS, &Map::new(), store.get("c"), LengthUnit::Mm).unwrap();
         assert_eq!(p.num("width"), 0.5);
         store.reset("c");

@@ -212,13 +212,19 @@ fn select_objects_and_components_by_clicking() {
     assert_eq!(app.history().undo.len(), 5, "selecting is not an edit");
 }
 
+fn sorted_ids(app: &mut App) -> Vec<u64> {
+    let mut ids: Vec<u64> = app.selection().components.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
 #[test]
 fn double_clicks_select_what_is_connected() {
     let mut app = App::new();
     menu(&mut app, &["create", "create.cylinder"]);
     let mesh = app.mesh("Cylinder1");
     let at = |v: &u64| mesh.vertices.iter().find(|p| p.id == *v).unwrap().position;
-    // Edges that face the camera: on the upper rim, and standing upright.
+    // Edges that face the camera: on the upper rim, and standing upright. More about loops: `loops.rs`.
     let sum = |e: &MeshEdgeDto, i: usize| at(&e.vertices[0])[i] + at(&e.vertices[1])[i];
     let mut edges: Vec<_> = mesh.edges.iter().collect();
     edges.sort_by(|a, b| (sum(b, 2) + sum(b, 0)).total_cmp(&(sum(a, 2) + sum(a, 0))));
@@ -229,29 +235,34 @@ fn double_clicks_select_what_is_connected() {
     let double = |app: &mut App, at: Value, modifiers: &[&str]| {
         app.pointer(json!({"action": "double_click", "at": at, "modifiers": modifiers}));
         fine(app);
-        let mut ids: Vec<u64> = app.selection().components.iter().map(|c| c.id).collect();
-        ids.sort_unstable();
-        ids
+        sorted_ids(app)
     };
 
     key(&mut app, "F10", &[]);
-    let loop_ = double(&mut app, place("edge", rim), &[]);
-    assert!(loop_.len() == 20 && loop_.contains(&rim) && loop_.iter().all(|e| !upright.contains(e)), "the rim");
-    // Shift adds and takes away whole loops.
-    assert!(double(&mut app, place("edge", rim), &["shift"]).is_empty());
-    assert_eq!(double(&mut app, place("edge", rim), &["shift"]), loop_);
-    assert!(double(&mut app, place("edge", rim), &["ctrl"]).is_empty());
     // Two edges across a quad: the ring.
     click(&mut app, place("edge", upright[0]), &[]);
     let mut ring = upright.clone();
     ring.sort_unstable();
     assert_eq!(double(&mut app, place("edge", upright[1]), &["shift"]), ring);
+    // A new loop around the wall, and nothing but a double click to find it again.
+    menu(&mut app, &["edit_mesh", "edit_mesh.insert_loop"]);
+    let new = sorted_ids(&mut app);
+    click(&mut app, place("edge", rim), &[]);
+    let cut = app.mesh("Cylinder1");
+    let place_of = |v: &u64| cut.vertices.iter().find(|p| p.id == *v).unwrap().position;
+    let front = |e: &&MeshEdgeDto| e.vertices.iter().map(place_of).map(|p| p[0] + p[2]).sum::<f64>();
+    let waist = cut.edges.iter().filter(|e| new.contains(&e.id)).max_by(|a, b| front(a).total_cmp(&front(b))).unwrap().id;
+    assert_eq!(double(&mut app, place("edge", waist), &[]), new);
+    // Shift adds and takes away whole loops.
+    assert!(double(&mut app, place("edge", waist), &["shift"]).is_empty());
+    assert_eq!(double(&mut app, place("edge", waist), &["shift"]), new);
+    assert!(double(&mut app, place("edge", waist), &["ctrl"]).is_empty());
 
     key(&mut app, "F11", &[]);
     let top = app.face_towards("Cylinder1", [0.0, 1.0, 0.0]);
-    assert_eq!(double(&mut app, place("face", top.id), &[]).len(), mesh.faces.len(), "the shell");
+    assert_eq!(double(&mut app, place("face", top.id), &[]).len(), cut.faces.len(), "the shell");
     key(&mut app, "F9", &[]);
-    assert_eq!(double(&mut app, place("vertex", top.vertices[0]), &[]).len(), mesh.vertices.len());
+    assert_eq!(double(&mut app, place("vertex", top.vertices[0]), &[]).len(), cut.vertices.len());
 }
 
 #[test]

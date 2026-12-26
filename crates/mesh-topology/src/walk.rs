@@ -18,6 +18,8 @@ pub enum Walk {
     Convert,
     Perimeter,
     ShortestPath,
+    /// Rows of faces and vertices, and the part of a row between two components.
+    Row,
 }
 
 /// What works in this build. Flip an entry when its function below is done.
@@ -31,7 +33,8 @@ pub const fn support(walk: Walk) -> Support {
         | Walk::Shrink
         | Walk::Convert
         | Walk::Perimeter
-        | Walk::ShortestPath => Support::Ready,
+        | Walk::ShortestPath
+        | Walk::Row => Support::Ready,
     }
 }
 
@@ -45,36 +48,66 @@ pub enum Convert {
     Contained,
 }
 
-/// Both directions from the seed. At a vertex with four edges in one ordered fan the walk takes the
-/// opposite edge. It ends at a pole, a boundary, an ambiguity or where it started. A border seed
-/// follows the border, and an edge between a face of five or more corners and a smaller one follows
-/// the outline of the large face, so that the rim of a capped cylinder is a loop.
-pub fn edge_loop(mesh: &PolyMesh, seed: EdgeId) -> Result<Vec<EdgeId>, TopoError> {
-    let e = *mesh.edge(seed).ok_or(TopoError::Missing(seed.into()))?;
-    if mesh.adjacency().is_border(seed) {
-        return boundary_edges(mesh, seed);
-    }
-    let mut seen = HashSet::from([seed]);
-    let mut walk = |mut v: VertexId| {
-        let mut out = Vec::new();
-        let mut at = seed;
-        while let Some(next) = opposite_at_vertex(mesh, v, at).or_else(|| along_rim(mesh, v, at)) {
-            if !seen.insert(next) {
-                break;
+/// The path of an edge loop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgePath {
+    /// Every edge as (tail, head), so that each head is the tail of the next.
+    pub edges: Vec<(EdgeId, [VertexId; 2])>,
+    /// The last head is the first tail, and the walk goes on there.
+    pub closed: bool,
+}
+
+impl EdgePath {
+    /// Both directions from the seed, for as long as `next` finds a way on from an edge at a vertex.
+    fn walk(mesh: &PolyMesh, seed: EdgeId, next: impl Fn(VertexId, EdgeId) -> Option<EdgeId>) -> Result<Self, TopoError> {
+        let ends = mesh.edge(seed).ok_or(TopoError::Missing(seed.into()))?.v;
+        let mut seen = HashSet::from([seed]);
+        let mut closed = false;
+        let mut half = |mut v: VertexId| {
+            let mut out = Vec::new();
+            let mut at = seed;
+            while let Some(id) = next(v, at) {
+                closed |= id == seed;
+                if !seen.insert(id) {
+                    break;
+                }
+                let Some(edge) = mesh.edge(id) else { break };
+                out.push((id, [v, edge.other(v)]));
+                v = edge.other(v);
+                at = id;
             }
-            out.push(next);
-            let Some(edge) = mesh.edge(next) else { break };
-            v = edge.other(v);
-            at = next;
-        }
-        out
-    };
-    let ahead = walk(e.v[1]);
-    let mut out = walk(e.v[0]);
-    out.reverse();
-    out.push(seed);
-    out.extend(ahead);
-    Ok(out)
+            out
+        };
+        let ahead = half(ends[1]);
+        let back = half(ends[0]);
+        let turned = back.into_iter().rev().map(|(e, [tail, head])| (e, [head, tail]));
+        Ok(EdgePath { edges: turned.chain([(seed, ends)]).chain(ahead).collect(), closed })
+    }
+
+    pub fn ids(&self) -> Vec<EdgeId> {
+        self.edges.iter().map(|e| e.0).collect()
+    }
+
+    /// The vertices along the path, in order.
+    pub fn vertices(&self) -> Vec<VertexId> {
+        let last = self.edges.last().filter(|_| !self.closed).map(|e| e.1[1]);
+        self.edges.iter().map(|e| e.1[0]).chain(last).collect()
+    }
+}
+
+/// Both directions from the seed. At a vertex with four edges in one closed fan the walk takes the
+/// opposite edge, whatever the faces around it look like. Anywhere else it ends: at a pole, at a
+/// corner of three edges, at a border and at a T. A border seed follows the whole border instead.
+pub fn edge_path(mesh: &PolyMesh, seed: EdgeId) -> Result<EdgePath, TopoError> {
+    if mesh.adjacency().is_border(seed) {
+        return EdgePath::walk(mesh, seed, |v, e| next_border(mesh, v, e));
+    }
+    EdgePath::walk(mesh, seed, |v, e| opposite_at_vertex(mesh, v, e))
+}
+
+/// The edges of [`edge_path`].
+pub fn edge_loop(mesh: &PolyMesh, seed: EdgeId) -> Result<Vec<EdgeId>, TopoError> {
+    Ok(edge_path(mesh, seed)?.ids())
 }
 
 /// The edge across from `e` at a regular vertex: four edges and four faces in one closed fan.
@@ -93,19 +126,6 @@ fn opposite_at_vertex(mesh: &PolyMesh, v: VertexId, e: EdgeId) -> Option<EdgeId>
     let mut rest = edges.iter().copied().filter(|x| *x != e && *x != a && *x != b);
     match (a != b, rest.next(), rest.next()) {
         (true, Some(x), None) => Some(x),
-        _ => None,
-    }
-}
-
-/// The next edge around a large face, at a vertex where only its outline and one side edge meet.
-fn along_rim(mesh: &PolyMesh, v: VertexId, e: EdgeId) -> Option<EdgeId> {
-    let adj = mesh.adjacency();
-    if adj.vertex_edges(v).len() != 3 || adj.vertex_edges(v).iter().any(|e| adj.edge_uses(*e).len() != 2) {
-        return None;
-    }
-    let mut large = adj.edge_uses(e).iter().filter(|u| mesh.face(u.face).is_some_and(|f| f.outer().len() > 4));
-    match (large.next(), large.next()) {
-        (Some(u), None) => other_edge_at(mesh, u.face, v, e),
         _ => None,
     }
 }
@@ -217,46 +237,27 @@ pub fn shell_faces(mesh: &PolyMesh, seed: FaceId) -> Result<Vec<FaceId>, TopoErr
 /// The connected open border through the seed, in order. Where two borders touch in one vertex the
 /// walk stays on the one it came from.
 pub fn boundary_edges(mesh: &PolyMesh, seed: EdgeId) -> Result<Vec<EdgeId>, TopoError> {
-    let e = *mesh.edge(seed).ok_or(TopoError::Missing(seed.into()))?;
-    let adj = mesh.adjacency();
-    if !adj.is_border(seed) {
+    mesh.require([seed.into()])?;
+    if !mesh.adjacency().is_border(seed) {
         return Err(TopoError::NoResult(format!("Edge {seed} is not on an open border")));
     }
-    // Turn around `v` through the faces until the next open edge.
-    let next_border = |v: VertexId, from: EdgeId| -> Option<EdgeId> {
-        let mut face = adj.edge_uses(from).first()?.face;
-        let mut edge = from;
-        for _ in 0..=adj.vertex_faces(v).len() {
-            edge = other_edge_at(mesh, face, v, edge)?;
-            match adj.edge_uses(edge) {
-                [_] => return Some(edge),
-                [a, b] => face = if a.face == face { b.face } else { a.face },
-                _ => return None,
-            }
+    Ok(EdgePath::walk(mesh, seed, |v, e| next_border(mesh, v, e))?.ids())
+}
+
+/// Turns around `v` through the faces, from one open edge to the next.
+fn next_border(mesh: &PolyMesh, v: VertexId, from: EdgeId) -> Option<EdgeId> {
+    let adj = mesh.adjacency();
+    let mut face = adj.edge_uses(from).first()?.face;
+    let mut edge = from;
+    for _ in 0..=adj.vertex_faces(v).len() {
+        edge = other_edge_at(mesh, face, v, edge)?;
+        match adj.edge_uses(edge) {
+            [_] => return Some(edge),
+            [a, b] => face = if a.face == face { b.face } else { a.face },
+            _ => return None,
         }
-        None
-    };
-    let mut seen = HashSet::from([seed]);
-    let mut walk = |mut v: VertexId| {
-        let mut out = Vec::new();
-        let mut at = seed;
-        while let Some(next) = next_border(v, at) {
-            if !seen.insert(next) {
-                break;
-            }
-            out.push(next);
-            let Some(edge) = mesh.edge(next) else { break };
-            v = edge.other(v);
-            at = next;
-        }
-        out
-    };
-    let ahead = walk(e.v[1]);
-    let mut out = walk(e.v[0]);
-    out.reverse();
-    out.push(seed);
-    out.extend(ahead);
-    Ok(out)
+    }
+    None
 }
 
 /// Neighbours of the same kind, the element itself included. Edges and faces touch through a shared
@@ -480,21 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn the_rim_of_a_cap_is_a_loop() {
+    fn the_rim_of_a_one_polygon_cap_is_no_loop() {
+        // Three edges meet in every vertex of the rim: two of the rim and one of the wall.
         let t = tube(6, 1, false);
         let p: Vec<DVec3> = t.vertices().iter().map(|v| v.position).collect();
         let mut faces: Vec<Vec<usize>> = t.faces().iter().map(|f| f.vertices().map(|v| v.0 as usize - 1).collect()).collect();
         faces.push((6..12).collect());
         let m = PolyMesh::from_polygons(&p, &faces).unwrap();
-        let l = edge_loop(&m, edge(&m, 7, 8)).unwrap();
-        assert!(l.len() == 6 && connected(&m, &l));
+        assert_eq!(edge_loop(&m, edge(&m, 7, 8)).unwrap(), [edge(&m, 7, 8)]);
         assert_eq!(edge_loop(&m, edge(&m, 1, 7)).unwrap().len(), 1, "a side edge has no way on");
-        // Every vertex of a cube has three edges, but no face is larger than the others.
-        let p: Vec<DVec3> = (0..8).map(|k| DVec3::new(f64::from(k & 1), f64::from(k >> 1 & 1), f64::from(k >> 2))).collect();
-        let sides = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
-        let cube = PolyMesh::from_polygons(&p, &sides.map(Vec::from)).unwrap();
-        assert!(cube.stats().closed);
-        assert_eq!(edge_loop(&cube, EdgeId(1)).unwrap(), [EdgeId(1)]);
+        // The open end is a border, and that is one loop.
+        assert_eq!(edge_loop(&m, edge(&m, 1, 2)).unwrap().len(), 6);
+        // Closed by triangles around a middle vertex, four edges meet along the rim.
+        let mut p = p;
+        p.push(DVec3::Z);
+        faces.pop();
+        faces.extend((0..6).map(|i| vec![6 + i, 6 + (i + 1) % 6, 12]));
+        let m = PolyMesh::from_polygons(&p, &faces).unwrap();
+        let l = edge_path(&m, edge(&m, 7, 8)).unwrap();
+        assert!(l.closed && l.edges.len() == 6 && connected(&m, &l.ids()) && l.vertices().len() == 6);
     }
 
     #[test]

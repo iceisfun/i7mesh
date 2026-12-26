@@ -5,6 +5,10 @@
 //! stays off until a value changes, so the result is not covered by a second copy of itself.
 //! The command works on the selection as it is at the moment, so picking something else while the
 //! window is open moves the preview there.
+//!
+//! The window opens for every command, also for one that cannot run now or is not implemented. It
+//! then says why, and Create and Apply wake up as soon as the reason is gone. The settings can be
+//! changed and saved in any case.
 
 use crate::Shell;
 use crate::scrub::{self, ScrubStep};
@@ -20,13 +24,17 @@ pub(crate) struct OptionBox {
     /// What the fields show, by parameter name.
     fields: Map<String, Value>,
     /// The first problem with the values.
-    error: Option<String>,
+    bad: Option<String>,
+    /// Why the preview shows nothing although the values are fine.
+    failed: Option<String>,
     preview: Preview,
     /// Shown before; a name that has to be typed has the keyboard from the first frame on.
     shown: bool,
     asks: bool,
     /// Something was entered. Until then a missing value is no mistake.
     touched: bool,
+    /// Bring it before the other windows.
+    raise: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,11 +52,13 @@ impl OptionBox {
         let mut b = OptionBox {
             command: spec.id,
             fields: Map::new(),
-            error: None,
+            bad: None,
+            failed: None,
             preview: Preview::Wanted,
             shown: false,
             asks: first_to_type(spec).is_some(),
             touched: false,
+            raise: true,
         };
         b.fill(shell, spec, true);
         b
@@ -91,7 +101,7 @@ fn shown(spec: &CommandSpec) -> impl Iterator<Item = &'static ParamSpec> {
 }
 
 /// Lengths and angles are edited as text in display units.
-fn to_field(p: &ParamSpec, v: Value, unit: mesh_core::LengthUnit) -> Value {
+pub(crate) fn to_field(p: &ParamSpec, v: Value, unit: mesh_core::LengthUnit) -> Value {
     let text = |v: &Value, length: bool| match v.as_f64() {
         Some(x) if length => Value::from(unit.format(x)),
         Some(x) => Value::from(format_number(x)),
@@ -128,65 +138,79 @@ fn window(shell: &mut Shell, ctx: &Context, b: &mut OptionBox) -> bool {
     let is_settings = spec.label.ends_with("Settings") || spec.label.ends_with("Preferences");
     let title = if is_settings || !spec.has_options() { spec.label.to_owned() } else { format!("{} Options", spec.label) };
     let rows = shown(&spec).count() as f32;
-    let at = free_corner(shell, ctx, egui::vec2(345.0, 135.0 + 24.0 * rows));
-    let out =
-        Window::new(title).id(egui::Id::unique(&id)).open(&mut open).collapsible(false).resizable(false).default_pos(at).show(
-            ctx,
-            |ui| {
-                let mut changed = false;
-                let mut focus = (!std::mem::replace(&mut b.shown, true)).then(|| first_to_type(&spec)).flatten();
-                egui::Grid::new("fields").num_columns(2).show(ui, |ui| {
-                    for p in shown(&spec) {
-                        changed |= label(shell, ui, &format!("{id}.field.{}", p.name), p, &mut b.fields);
-                        let v = b.fields.entry(p.name).or_insert(Value::Null);
-                        changed |= field(ui, &format!("{id}.field.{}", p.name), p, v, focus.take_if(|f| *f == p.name).is_some());
-                        ui.end_row();
-                    }
-                });
-                if changed {
-                    b.touched = true;
-                    b.preview = Preview::Wanted;
-                    refresh_preview(shell, &spec, b);
+    let rest = if spec.has_options() { 135.0 } else { 112.0 };
+    let size = egui::vec2(345.0, rest + 24.0 * rows);
+    let at = free_corner(shell, ctx, size);
+    let out = Window::new(title)
+        .id(egui::Id::unique(&id))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(at)
+        // Before it has a size egui would take it for a much higher one and move it up from the lower corners.
+        .default_height(size.y)
+        .show(ctx, |ui| {
+            let mut changed = false;
+            let mut focus = (!std::mem::replace(&mut b.shown, true)).then(|| first_to_type(&spec)).flatten();
+            egui::Grid::new("fields").num_columns(2).show(ui, |ui| {
+                for p in shown(&spec) {
+                    changed |= label(shell, ui, &format!("{id}.field.{}", p.name), p, &mut b.fields);
+                    let v = b.fields.entry(p.name).or_insert(Value::Null);
+                    changed |= field(ui, &format!("{id}.field.{}", p.name), p, v, focus.take_if(|f| *f == p.name).is_some());
+                    ui.end_row();
                 }
-                let availability = shell.availability(spec.id, &b.params());
-                let problem = b.error.clone().or(availability.reason);
-                match &problem {
-                    Some(_) if !b.touched && b.incomplete(&spec) => ui.label(spec.help),
-                    Some(why) => ui.colored_label(theme::ERROR, why.as_str()).tag(format!("{id}.error"), why.as_str(), "label"),
-                    None => ui.label(spec.help),
+            });
+            if changed {
+                b.touched = true;
+                b.preview = Preview::Wanted;
+                refresh_preview(shell, &spec, b);
+            }
+            let availability = shell.availability(spec.id, &b.params());
+            let missing = !b.touched && b.incomplete(&spec);
+            let reasons = [&availability.reason, &b.bad, &b.failed].into_iter().flatten();
+            let problem = reasons.cloned().reduce(|a, b| if a.contains(&b) { a } else { format!("{a}. {b}") });
+            // A value nobody could have entered yet is no mistake.
+            let shown = if missing { &availability.reason } else { &problem };
+            match shown {
+                Some(why) => {
+                    ui.colored_label(theme::of(ui.ctx()).error, why.as_str()).tag(format!("{id}.error"), why.as_str(), "label")
+                }
+                None => ui.label(spec.help),
+            };
+            if let Some(text) = targets(shell, &spec) {
+                ui.weak(&text).tag(format!("{id}.target"), &text, "label");
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let button = |ui: &mut Ui, name: &str, text: &str, reason: Option<&str>| {
+                    let r = ui.add_enabled(reason.is_none(), egui::Button::new(text));
+                    r.tag_with(format!("{id}.{name}"), text, "button", reason, Value::Null).clicked()
                 };
-                if let Some(text) = targets(shell, &spec) {
-                    ui.weak(&text).tag(format!("{id}.target"), &text, "label");
+                let why = problem.as_deref();
+                if button(ui, "create", if creates { "Create" } else { "OK" }, why) {
+                    keep = !commit(shell, &spec, b);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let button = |ui: &mut Ui, name: &str, text: &str, reason: Option<&str>| {
-                        let r = ui.add_enabled(reason.is_none(), egui::Button::new(text));
-                        r.tag_with(format!("{id}.{name}"), text, "button", reason, Value::Null).clicked()
-                    };
-                    let why = problem.as_deref();
-                    if button(ui, "create", if creates { "Create" } else { "OK" }, why) {
-                        keep = !commit(shell, &spec, b);
+                if button(ui, "apply", "Apply", why) {
+                    commit(shell, &spec, b);
+                }
+                if button(ui, "close", "Close", None) {
+                    keep = false;
+                }
+                if spec.has_options() {
+                    if button(ui, "reset", "Reset", None) {
+                        b.fill(shell, &spec, false);
+                        b.preview = Preview::Wanted;
                     }
-                    if button(ui, "apply", "Apply", why) {
-                        commit(shell, &spec, b);
+                    if button(ui, "save", "Save Settings", b.bad.as_deref()) {
+                        save(shell, &spec, b);
                     }
-                    if button(ui, "close", "Close", None) {
-                        keep = false;
-                    }
-                    if spec.has_options() {
-                        if button(ui, "reset", "Reset", None) {
-                            b.fill(shell, &spec, false);
-                            b.preview = Preview::Wanted;
-                        }
-                        if button(ui, "save", "Save Settings", why) {
-                            save(shell, &spec, b);
-                        }
-                    }
-                });
-            },
-        );
+                }
+            });
+        });
     if let Some(r) = out {
+        if std::mem::take(&mut b.raise) {
+            ctx.move_to_top(r.response.layer_id);
+        }
         crate::widgets::mark(ctx, r.response.layer_id, id, spec.label, "window", r.response.rect, Value::Null);
     }
     if !(keep && open) {
@@ -197,7 +221,8 @@ fn window(shell: &mut Shell, ctx: &Context, b: &mut OptionBox) -> bool {
 }
 
 /// Where a new window of about this size hides the least: in the corner of the panes that keeps the
-/// active pane, with its preview, and the windows already open in view.
+/// active pane, with its preview, and the windows already open in view. With several windows open, a
+/// place above or below one of them can be better.
 fn free_corner(shell: &Shell, ctx: &Context, size: egui::Vec2) -> egui::Pos2 {
     let panes = &shell.workspace;
     let area = panes.panes().iter().filter_map(|p| p.rect).reduce(egui::Rect::union).unwrap_or(ctx.content_rect()).shrink(8.0);
@@ -214,7 +239,10 @@ fn free_corner(shell: &Shell, ctx: &Context, size: egui::Vec2) -> egui::Pos2 {
         let own = egui::Rect::from_min_size(*at, size);
         keep.iter().map(|r| own.intersect(*r)).filter(|r| r.is_positive()).map(|r| r.area()).sum()
     };
-    corners.into_iter().min_by(|a, b| hidden(a).total_cmp(&hidden(b))).unwrap_or(area.min)
+    let beside = keep.iter().skip(1).flat_map(|r| [r.bottom() + 6.0, r.top() - 6.0 - size.y]);
+    let beside = beside.filter(|y| (corners[0].y..=bottom).contains(y));
+    let between = beside.flat_map(|y| [egui::pos2(area.left(), y), egui::pos2(right, y)]);
+    corners.into_iter().chain(between).min_by(|a, b| hidden(a).total_cmp(&hidden(b))).unwrap_or(area.min)
 }
 
 fn call(spec: &CommandSpec, b: &OptionBox) -> CommandCall {
@@ -231,24 +259,24 @@ fn refresh_preview(shell: &mut Shell, spec: &CommandSpec, b: &mut OptionBox) {
         Preview::Waiting if !dragging => b.preview = Preview::Wanted,
         _ => {}
     }
+    let call = call(spec, b);
+    let words = |e: CommandError| e.in_words(spec.params).to_string();
+    b.bad = shell.engine().resolve(spec, &call).err().map(words);
+    b.failed = None;
     if b.preview == Preview::Wanted {
-        let call = call(spec, b);
-        let words = |e: CommandError| e.in_words(spec.params).to_string();
-        b.error = shell.engine().resolve(spec, &call).err().map(words);
-        let started = if ours {
-            shell.engine_mut().update_session(call.params).map_err(words)
+        // Without a preview (not implemented, or nothing a scene could show) this fails and leaves
+        // the one of another box alone.
+        if ours {
+            shell.engine_mut().update_session(call.params).ok();
         } else {
-            shell.engine_mut().begin_session(SessionKind::Draft, call).map_err(words)
-        };
+            shell.engine_mut().begin_session(SessionKind::Draft, call).ok();
+        }
         let running = shell.engine().session().is_some_and(|s| s.kind() == SessionKind::Draft && s.call().command == spec.id);
         b.preview = if running { Preview::Running } else { Preview::Off };
-        if running && b.error.is_none() {
-            b.error = started.err();
-        }
     }
     if b.preview == Preview::Running {
         let error = shell.engine().session().and_then(|s| s.error()).cloned();
-        b.error = error.map(|e| e.in_words(spec.params).to_string());
+        b.failed = error.map(words).filter(|e| b.bad.as_ref() != Some(e));
     }
 }
 
@@ -300,6 +328,9 @@ fn targets(shell: &Shell, spec: &CommandSpec) -> Option<String> {
     let previewed = engine.session().filter(|s| s.call().command == spec.id).map(|s| s.base());
     let state = previewed.unwrap_or(engine.committed());
     let sel = &state.selection;
+    if let Some(text) = in_order(state, spec.id) {
+        return Some(text);
+    }
     let name = |n: &mesh_core::NodeId| state.doc.node(*n).map_or("?", |n| n.name.as_str()).to_owned();
     let mut names: Vec<_> = sel.objects().iter().take(3).map(name).collect();
     if sel.objects().len() > 3 {
@@ -310,6 +341,42 @@ fn targets(shell: &Shell, spec: &CommandSpec) -> Option<String> {
     }
     let what = sel.mode.component().map_or(String::new(), |k| format!("{} of ", k.count_label(sel.components().len())));
     Some(format!("Works on: {what}{}", names.join(", ")))
+}
+
+/// The mesh that a command changes, if the order of selection decides that.
+pub(crate) fn target_of(shell: &Shell, command: &str) -> Option<mesh_core::NodeId> {
+    let state = shell.engine().committed();
+    in_order(state, command)?;
+    state.selection.objects().iter().copied().find(|n| state.doc.mesh_of(*n).is_some())
+}
+
+/// For commands where it matters which mesh was selected first: what each one is there for. `None` for
+/// the others, and while there are not two meshes.
+fn in_order(state: &mesh_scene::DocState, command: &str) -> Option<String> {
+    let role = match command {
+        "mesh.boolean_union" | "mesh.combine" => "Joined to it",
+        "mesh.boolean_difference" => "Cut away",
+        "mesh.boolean_intersection" => "Kept only where it overlaps",
+        _ => return None,
+    };
+    let meshes = state.selection.objects().iter().filter(|n| state.doc.mesh_of(**n).is_some());
+    let names: Vec<&str> = meshes.filter_map(|n| Some(state.doc.node(*n)?.name.as_str())).collect();
+    let (first, others) = names.split_first().filter(|(_, o)| !o.is_empty())?;
+    let mut list = others.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    if others.len() > 3 {
+        list += &format!(" and {} more", others.len() - 3);
+    }
+    Some(format!("Target, selected first: {first}\n{role}: {list}"))
+}
+
+impl Shell {
+    /// The help of a command, and what it would do to which of the selected meshes if their order matters.
+    pub(crate) fn help_with_order(&self, command: &str, help: &str) -> String {
+        match in_order(self.engine().committed(), command) {
+            Some(text) => format!("{help}\n{text}"),
+            None => help.to_owned(),
+        }
+    }
 }
 
 /// A choice in words. Unit symbols are written as they are.
@@ -365,10 +432,15 @@ fn field(ui: &mut Ui, id: &str, p: &ParamSpec, v: &mut Value, focus: bool) -> bo
 }
 
 impl Shell {
-    /// Opens the option box of a command, or does nothing when it is open already.
+    /// Opens the option box of a command, whether it can run now or not. One that is open already comes
+    /// to the front.
     pub(crate) fn open_options(&mut self, command: &str) {
         let Some(spec) = self.registry().get(command).copied() else { return };
-        if !self.option_boxes.iter().any(|b| b.command == spec.id) {
+        if spec.id == crate::prefs::COMMAND {
+            self.open_preferences(None);
+        } else if let Some(b) = self.option_boxes.iter_mut().find(|b| b.command == spec.id) {
+            b.raise = true;
+        } else {
             let b = OptionBox::new(self, &spec);
             self.option_boxes.push(b);
         }

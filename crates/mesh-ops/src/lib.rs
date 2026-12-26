@@ -20,7 +20,7 @@ mod vertices;
 mod work;
 
 pub use bevel::{BevelEdges, bevel_edges};
-pub use boolean::{BooleanKind, boolean};
+pub use boolean::{BooleanKind, BooleanOutput, boolean, not_solid};
 pub use edges::{
     BridgeEdges, InsertEdgeLoop, SplitEdges, bridge_edges, collapse_edges, connect, dissolve, extrude_edges, fill_holes,
     insert_edge_loop, set_edge_hardness, slide_edges, split_edges,
@@ -79,7 +79,7 @@ pub enum Op {
 /// What works in this build. Flip an entry when the operation is done and tested; the commands,
 /// menus and shelf follow.
 pub const fn support(op: Op) -> Support {
-    use Support::{Planned, Ready};
+    use Support::Ready;
     match op {
         Op::Primitive(kind) => primitives::support(kind),
         Op::TransformVertices
@@ -111,8 +111,8 @@ pub const fn support(op: Op) -> Support {
         | Op::Combine
         | Op::Separate
         | Op::Subdivide
-        | Op::Cleanup => Ready,
-        Op::Boolean => Planned("Booleans need a solid kernel, which has not been chosen yet"),
+        | Op::Cleanup
+        | Op::Boolean => Ready,
     }
 }
 

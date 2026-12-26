@@ -4,7 +4,7 @@ use crate::buttons::icon_button;
 use crate::viewport::op_of;
 use crate::widgets::{Tag, field_id};
 use crate::{Shell, icons, theme};
-use egui::{Align2, Color32, FontId, PointerButton, Rect, ScrollArea, Sense, Stroke, TextEdit, Ui};
+use egui::{Align2, FontId, PointerButton, Rect, ScrollArea, Sense, Stroke, TextEdit, Ui};
 use mesh_core::NodeId;
 use mesh_scene::{CommandCall, Document, Payload, SelectionItem, Targets};
 use serde_json::{Map, Value};
@@ -195,13 +195,13 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, row.selected, &row.name));
     let painter = ui.painter();
     if row.selected {
-        painter.rect_filled(rect, 2.0, theme::ACCENT_FILL);
+        painter.rect_filled(rect, 2.0, theme::of(ui.ctx()).accent_fill);
     } else if r.hovered() {
         painter.rect_filled(rect, 2.0, ui.visuals().faint_bg_color.gamma_multiply(1.4));
     }
     let color = match (row.shown, row.selected) {
         (false, _) => ui.visuals().weak_text_color().gamma_multiply(0.75),
-        (true, true) => Color32::WHITE,
+        (true, true) => ui.visuals().strong_text_color(),
         (true, false) => ui.visuals().text_color(),
     };
     let icon = Rect::from_min_size(rect.min + egui::vec2(3.0, 3.0), egui::Vec2::splat(ROW - 6.0));
@@ -223,9 +223,10 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
     if r.drag_started_by(PointerButton::Primary) || r.drag_started_by(PointerButton::Middle) {
         shell.outliner.drag = Some(row.id);
     }
-    if r.double_clicked() {
+    let clicks = crate::buttons::clicks(&r);
+    if clicks == 2 {
         shell.outliner.renaming = Some(row.id);
-    } else if r.clicked() {
+    } else if clicks > 0 {
         shell.select(&[SelectionItem::object(row.id)], op_of(ui.input(|i| i.modifiers)));
     } else if r.secondary_clicked() && !row.selected {
         shell.select(&[SelectionItem::object(row.id)], mesh_scene::SelectOp::Replace);
@@ -243,7 +244,7 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
         0.72.. if row.parent_of == 0 || !row.open => Drop::After(row.id),
         _ => Drop::Into(row.id),
     };
-    let line = Stroke::new(2.0, theme::ACCENT);
+    let line = Stroke::new(2.0, theme::of(ui.ctx()).accent);
     match drop {
         Drop::Before(_) => painter.hline(rect.x_range(), rect.top() + 1.0, line),
         Drop::After(_) => painter.hline(rect.x_range(), rect.bottom() - 1.0, line),

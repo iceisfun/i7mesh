@@ -3,6 +3,8 @@
 //! A [`Gesture`] starts at a press inside a pane and keeps that pane until the button goes up, no
 //! matter where the pointer travels. It ends exactly once: release finishes, Escape cancels.
 
+use crate::extend::Click;
+use crate::prefs::CameraDrag;
 use crate::radial::Mark;
 use crate::tools::{drag_call, drag_text};
 use crate::{Pane, PaneId, Shell, Tool, widgets};
@@ -89,7 +91,9 @@ struct Key {
     display: DisplaySettings,
     grid: GridSettings,
     hover: Option<SelectionItem>,
+    target: Option<mesh_core::NodeId>,
     overlay: Vec<OverlayPrim>,
+    palette: Palette,
 }
 
 impl PaneRenderer {
@@ -119,11 +123,11 @@ impl PaneRenderer {
         if drawn.key.as_ref() != Some(&key) {
             let input = FrameInput {
                 document: shell.engine().document(),
-                selection: shell.engine().selection(),
+                selection: &shell.drawn_selection(),
                 view: &key.view,
                 display: &key.display,
                 grid: &key.grid,
-                palette: &Palette::default(),
+                palette: &key.palette,
                 hover: key.hover,
                 overlay: &key.overlay,
             };
@@ -155,7 +159,7 @@ impl Shell {
             view: &view,
             display: &display,
             grid: &self.grid,
-            palette: &Palette::default(),
+            palette: &self.prefs.palette(),
             hover: None,
             overlay: &[],
         };
@@ -194,7 +198,7 @@ pub(crate) fn show_panes(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mu
         p.rect = None;
     }
     shell.hovered_pane = None;
-    ui.painter().rect_filled(ui.max_rect(), 0.0, crate::theme::PANE_BORDER);
+    ui.painter().rect_filled(ui.max_rect(), 0.0, crate::theme::of(ui.ctx()).pane_border);
     if let Some(pane) = shell.workspace.maximized {
         show_pane(shell, renderer, ui, gpu, pane);
     } else {
@@ -284,7 +288,7 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
             _ => None,
         });
         let hot = ctx.pointer_latest_pos().filter(|_| shell.hovered_pane == Some(id) && captured.is_none());
-        let hot = hot.and_then(|p| gizmo.hit_test(&view, dvec(p - body.min), HANDLE_REACH));
+        let hot = hot.and_then(|p| gizmo.hit_test(&view, dvec(p - body.min), shell.prefs.handle_reach));
         let shown = captured.map_or(gizmo, |(_, g)| g);
         overlay = shown.geometry(&view, hot, captured.map(|(h, _)| h));
         for h in shown.handles() {
@@ -309,14 +313,23 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
         overlay.extend(snapped.iter().flat_map(|hit| hit.marker(&view)));
     }
     let pane = shell.workspace.pane(id);
-    let key =
-        Key { revision: shell.engine().revision(), view, display: pane.display, grid: shell.grid, hover: shell.hover, overlay };
+    let key = Key {
+        revision: shell.engine().revision(),
+        view,
+        display: pane.display,
+        grid: shell.grid,
+        hover: shell.hover,
+        target: shell.shown_target(),
+        overlay,
+        palette: shell.prefs.palette(),
+    };
     let texture = renderer.draw(shell, gpu, id, key);
     let painter = ui.painter_at(full);
     painter.image(texture, body, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     if shell.workspace.active == id {
-        painter.rect_stroke(full, 0.0, Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+        painter.rect_stroke(full, 0.0, Stroke::new(1.0, crate::theme::of(ui.ctx()).accent), egui::StrokeKind::Inside);
     }
+    crate::order::label(shell, ui, id, &view, body);
     if pane.display.show_statistics {
         statistics(shell, ui, body);
     }
@@ -329,8 +342,8 @@ fn show_pane(shell: &mut Shell, renderer: &mut PaneRenderer, ui: &mut Ui, gpu: &
         painter.rect(
             r,
             0.0,
-            crate::theme::ACCENT.gamma_multiply(0.12),
-            Stroke::new(1.0, crate::theme::ACCENT),
+            crate::theme::of(ui.ctx()).accent.gamma_multiply(0.12),
+            Stroke::new(1.0, crate::theme::of(ui.ctx()).accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -348,13 +361,10 @@ fn statistics(shell: &Shell, ui: &Ui, body: Rect) {
     let line = |name: &str, i: usize| format!("{name:<6} {:>8} {:>8}\n", all[i], selected[i]);
     let text = format!("{}{}{}", line("Verts", 0), line("Edges", 1), line("Faces", 2));
     let at = body.min + egui::vec2(8.0, 6.0);
-    ui.painter().text(at, egui::Align2::LEFT_TOP, text, egui::FontId::monospace(11.0), Color32::from_gray(210));
+    let [r, g, b] = shell.prefs.palette().background;
+    let color = Color32::from_gray(if r + g + b > 1.5 { 30 } else { 210 });
+    ui.painter().text(at, egui::Align2::LEFT_TOP, text, egui::FontId::monospace(11.0), color);
 }
-
-/// Reach of point and edge snapping, points.
-const SNAP_REACH: f64 = 14.0;
-/// Reach of a manipulator handle, points.
-const HANDLE_REACH: f64 = 7.0;
 
 fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: bool) {
     struct Now {
@@ -362,7 +372,8 @@ fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: b
         modifiers: Modifiers,
         pressed: Option<PointerButton>,
         released: Vec<PointerButton>,
-        double: bool,
+        /// Of the primary button: 2 for the second click of a double click.
+        clicks: u8,
         time: f64,
         wheel: f32,
     }
@@ -372,7 +383,14 @@ fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: b
         modifiers: i.modifiers,
         pressed: BUTTONS.into_iter().find(|b| i.pointer.button_pressed(*b)),
         released: BUTTONS.into_iter().filter(|b| i.pointer.button_released(*b)).collect(),
-        double: i.pointer.button_double_clicked(PointerButton::Primary),
+        clicks: match (
+            i.pointer.button_double_clicked(PointerButton::Primary),
+            i.pointer.button_triple_clicked(PointerButton::Primary),
+        ) {
+            (_, true) => 3,
+            (true, _) => 2,
+            _ => 1,
+        },
         time: i.time,
         // Raw steps, not egui's smoothed value: zooming must not depend on the frame rate.
         wheel: i
@@ -394,11 +412,14 @@ fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: b
 
     if hovered && shell.gesture.is_none() {
         if now.wheel != 0.0 {
-            shell.space = None;
+            shell.no_tap();
+            let prefs = shell.prefs;
+            let turn = f64::from(now.wheel) * prefs.zoom_speed * if prefs.wheel_reversed { -1.0 } else { 1.0 };
             let pane = shell.workspace.pane_mut(id);
             if let Some(view) = pane.view(ppp) {
                 let before = pane.camera;
-                pane.camera = view.zoomed_at(0.88f64.powf(now.wheel.into()), local);
+                let at = if prefs.zoom_to_pointer { local } else { view.size * 0.5 };
+                pane.camera = view.zoomed_at(0.88f64.powf(turn), at);
                 pane.remember(before);
             }
         }
@@ -421,7 +442,7 @@ fn interact(shell: &mut Shell, ctx: &Context, id: PaneId, body: Rect, hovered: b
             });
         }
     }
-    gesture(shell, ctx, id, body, pos, &now.released, now.double, now.time);
+    gesture(shell, ctx, id, body, pos, &now.released, now.clicks, now.time);
     // Last, so that it shows what the gesture left behind.
     match &shell.gesture {
         None if hovered => shell.update_hover(id, ppp, pos, local),
@@ -439,7 +460,7 @@ fn gesture(
     body: Rect,
     pos: Pos2,
     released: &[PointerButton],
-    double: bool,
+    clicks: u8,
     time: f64,
 ) {
     let ppp = ctx.pixels_per_point();
@@ -451,24 +472,9 @@ fn gesture(
         crate::radial::draw(shell, ctx, *m, g.start, pos);
     }
     if released.contains(&g.button) {
-        finish(shell, g, body, ppp, time, double);
+        finish(shell, g, body, ppp, time, clicks);
     } else {
         shell.gesture = Some(g);
-    }
-}
-
-/// The camera motion of a press, if it is one.
-fn navigation(button: PointerButton, m: Modifiers, middle_alone: bool, before: Camera) -> Option<GestureKind> {
-    match button {
-        PointerButton::Primary if m.alt => Some(GestureKind::Tumble { before }),
-        PointerButton::Middle if m.alt => Some(GestureKind::Track { before }),
-        PointerButton::Secondary if m.alt => Some(GestureKind::Dolly { before }),
-        PointerButton::Middle if middle_alone => Some(match (m.shift, m.ctrl || m.command) {
-            (true, _) => GestureKind::Track { before },
-            (_, true) => GestureKind::Dolly { before },
-            _ => GestureKind::Tumble { before },
-        }),
-        _ => None,
     }
 }
 
@@ -482,8 +488,12 @@ fn begin(
     time: f64,
 ) -> Option<GestureKind> {
     let before = shell.workspace.pane(id).camera;
-    if let Some(kind) = navigation(button, m, shell.prefs.middle_navigates, before) {
-        return Some(kind);
+    if let Some(motion) = shell.prefs.camera_drag(button, m) {
+        return Some(match motion {
+            CameraDrag::Orbit => GestureKind::Tumble { before },
+            CameraDrag::Pan => GestureKind::Track { before },
+            CameraDrag::Zoom => GestureKind::Dolly { before },
+        });
     }
     let view = shell.workspace.pane(id).view(ppp)?;
     if button == PointerButton::Secondary {
@@ -493,7 +503,7 @@ fn begin(
         return None;
     }
     if let Some(gizmo) = shell.gizmo()
-        && let Some(handle) = gizmo.hit_test(&view, at, HANDLE_REACH)
+        && let Some(handle) = gizmo.hit_test(&view, at, shell.prefs.handle_reach)
     {
         return match gizmo.begin_drag(&view, handle, at) {
             Ok(drag) => Some(GestureKind::Manipulate {
@@ -514,15 +524,17 @@ fn begin(
 fn step(shell: &mut Shell, g: &mut Gesture, body: Rect, pos: Pos2, ppp: f32) {
     let delta = dvec(pos - g.last);
     let height = f64::from(body.height());
+    let speed = (shell.prefs.orbit_speed, shell.prefs.zoom_speed);
     let snap = shell.prefs.snapping(&shell.grid, shell.snapping_on());
     let pane = shell.workspace.pane_mut(g.pane);
     match &mut g.kind {
-        GestureKind::Tumble { .. } => pane.camera.tumble(delta),
+        GestureKind::Tumble { .. } => pane.camera.tumble(delta * speed.0),
         GestureKind::Track { .. } => pane.camera.track(delta, height),
-        GestureKind::Dolly { .. } => pane.camera.dolly((-(delta.x + delta.y) * 0.006).exp()),
+        GestureKind::Dolly { .. } => pane.camera.dolly((-(delta.x + delta.y) * 0.006 * speed.1).exp()),
         GestureKind::Select | GestureKind::Mark(_) => {}
         GestureKind::Manipulate { drag, shown, pivot, snapped } => {
-            if g.travel < 1.0 || pos == g.last {
+            // Until then it can still become a click, which moves nothing.
+            if g.travel < CLICK_TRAVEL || pos == g.last {
                 return;
             }
             let Some(view) = pane.view(ppp) else { return };
@@ -550,47 +562,73 @@ fn step(shell: &mut Shell, g: &mut Gesture, body: Rect, pos: Pos2, ppp: f32) {
     }
 }
 
-fn finish(shell: &mut Shell, g: Gesture, body: Rect, ppp: f32, time: f64, double: bool) {
-    let clicked = shell.last_click.take();
+fn finish(shell: &mut Shell, g: Gesture, body: Rect, ppp: f32, time: f64, clicks: u8) {
+    let first = shell.last_click.take().filter(|c| c.began(g.pane, g.start));
+    let doubled = shell.doubled.take();
     match g.kind {
         GestureKind::Tumble { before } | GestureKind::Track { before } | GestureKind::Dolly { before } => {
             shell.workspace.pane_mut(g.pane).remember(before);
         }
-        GestureKind::Manipulate { .. } => {
-            // The first click of a double click brings up the handles, right where the second lands.
-            if let Some(item) = clicked.filter(|_| double && g.travel < CLICK_TRAVEL) {
-                if shell.engine().session().is_some_and(|s| s.kind() == SessionKind::Drag) {
-                    shell.engine_mut().cancel_session();
-                }
-                return shell.select_connected(item, g.modifiers);
-            }
-            shell.end_drag();
-        }
         GestureKind::Mark(m) => m.release(shell, g.pane, g.start, g.last - g.start, g.travel, time),
+        // The handles lie over what is selected. A click on one of them moves nothing, so with Shift or
+        // Ctrl it is for what lies below, and a double click always is.
+        GestureKind::Manipulate { .. } if g.travel < CLICK_TRAVEL => {
+            let changes = g.modifiers.shift || g.modifiers.ctrl || g.modifiers.command;
+            click(shell, &g, body, ppp, clicks, first, doubled, changes);
+        }
+        GestureKind::Manipulate { .. } => shell.end_drag(),
+        GestureKind::Select if g.travel < CLICK_TRAVEL => click(shell, &g, body, ppp, clicks, first, doubled, true),
         GestureKind::Select => {
             let Some(view) = shell.workspace.pane(g.pane).view(ppp) else { return };
-            let items = if g.travel < CLICK_TRAVEL {
-                let hit = shell.pick(g.pane, &view, dvec(g.start - body.min));
-                if let Some(item) = hit.filter(|i| double && i.component.is_some()) {
-                    return shell.select_connected(item, g.modifiers);
-                }
-                if hit.is_none() && shell.explain_miss(&view, dvec(g.start - body.min)) {
-                    return;
-                }
-                shell.last_click = hit.filter(|i| i.component.is_some());
-                Ok(hit.into_iter().collect::<Vec<_>>())
-            } else {
-                let r = Rect::from_two_pos(g.start, g.last);
-                let enclosed = shell.prefs.marquee_encloses;
-                shell.with_filter(g.pane, |doc, f| {
-                    pick_rect(&view, doc, &PickFilter { enclosed, ..*f }, dvec(r.min - body.min), dvec(r.max - body.min))
-                })
-            };
+            let r = Rect::from_two_pos(g.start, g.last);
+            let enclosed = shell.prefs.marquee_encloses;
+            let items = shell.with_filter(g.pane, |doc, f| {
+                pick_rect(&view, doc, &PickFilter { enclosed, ..*f }, dvec(r.min - body.min), dvec(r.max - body.min))
+            });
             match items {
                 Ok(items) => shell.select(&items, op_of(g.modifiers)),
                 Err(e) => shell.warn(e.to_string()),
             }
         }
+    }
+}
+
+/// A click in a pane. `selects` is off for a plain click on a handle: it picks nothing, but it can be
+/// the first of a double click.
+#[allow(clippy::too_many_arguments, reason = "the clicks before this one")]
+fn click(
+    shell: &mut Shell,
+    g: &Gesture,
+    body: Rect,
+    ppp: f32,
+    clicks: u8,
+    first: Option<Click>,
+    doubled: Option<SelectionItem>,
+    selects: bool,
+) {
+    // What the first click found counts, even if the second one, a little beside it, finds something else.
+    // A quick click somewhere else before the two makes egui count three. After a double click there is no
+    // `first`, so a third click at the same place does not come here.
+    if let Some(first) = first.filter(|_| clicks >= 2 && shell.prefs.double_click_extends) {
+        shell.doubled = Some(first.item);
+        return shell.select_connected(first, g.modifiers);
+    }
+    let Some(view) = shell.workspace.pane(g.pane).view(ppp) else { return };
+    let at = dvec(g.start - body.min);
+    let hit = shell.pick(g.pane, &view, at);
+    if clicks == 3 && doubled.is_some() && hit == doubled {
+        shell.doubled = doubled;
+        return;
+    }
+    let now = hit.and_then(|i| shell.note_click(i, g.pane, g.start));
+    shell.last_click = now;
+    if !selects || (hit.is_none() && shell.explain_miss(&view, at)) {
+        return;
+    }
+    let op = op_of(g.modifiers);
+    shell.select(hit.as_slice(), op);
+    if let Some(item) = hit {
+        shell.set_anchor(item, now.and_then(|c| c.from).filter(|_| op != SelectOp::Replace));
     }
 }
 
@@ -633,12 +671,16 @@ impl Shell {
             through: d.xray,
             cull_backfaces: d.backface_cull,
             wireframe: d.shading == mesh_view::Shading::Wireframe,
+            tolerance: self.prefs.pick_reach,
             ..PickFilter::new(sel.mode)
         };
         f(self.engine().document(), &filter)
     }
 
     fn update_hover(&mut self, id: PaneId, ppp: f32, pos: Pos2, local: DVec2) {
+        if !self.prefs.hover_highlight {
+            return self.clear_hover();
+        }
         let pane = self.workspace.pane(id);
         let Some(view) = pane.view(ppp) else { return };
         let key = HoverKey { pane: id, at: pos, revision: self.engine().revision(), view, display: pane.display };
@@ -696,7 +738,7 @@ impl Shell {
         let nothing = mesh_scene::Selection::default();
         let moving = if pivot { &nothing } else { &state.selection };
         let kinds = [(on.vertex, SnapKind::Vertex), (on.edge, SnapKind::Edge)];
-        kinds.iter().filter(|(on, _)| *on).find_map(|(_, k)| snap_at(view, &state.doc, *k, moving, at, SNAP_REACH))
+        kinds.iter().filter(|(on, _)| *on).find_map(|(_, k)| snap_at(view, &state.doc, *k, moving, at, self.prefs.snap_reach))
     }
 
     pub(crate) fn select(&mut self, items: &[SelectionItem], op: SelectOp) {

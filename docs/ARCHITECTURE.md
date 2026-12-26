@@ -49,11 +49,13 @@ Rules that keep it whole:
 | Interface and shell commands | `crates/mesh-ui` (`src/commands.rs`) |
 | Program, protocol, MCP, end-to-end tests | `crates/mesh-app`, `crates/mesh-control`, `crates/mesh-mcp` |
 
-Files of `mesh-ui`: `shell.rs` (state, dispatch, frame), `commands.rs` (shell commands), `menus.rs` (menu
+Files of `mesh-ui`: `shell.rs` (state, dispatch, frame), `commands.rs` and
+`settings_commands.rs` (shell commands), `menus.rs` (menu
 tree), `menu_bar.rs` (menus and palettes), `option_box.rs`, `keymap.rs`, `input.rs` (key routing),
 `viewport.rs` (pane drawing and gestures), `extend.rs` (double clicks), `hotbox.rs`, `radial.rs` (marking menus and
-context lists), `scrub.rs`, `shortcuts.rs`, `prefs.rs`, `icons.rs`, `workspace.rs` (panes and layouts), `tools.rs`,
-`outliner.rs`, `channel_box.rs`, `shelf.rs`, `toolbox.rs`, `status_bar.rs`, `dialogs.rs`, `buttons.rs`,
+context lists), `scrub.rs`, `shortcuts.rs` (Hotkey Editor), `prefs.rs` (values),
+`preferences.rs` (window), `recovery.rs`, `icons.rs`, `workspace.rs` (panes and layouts), `tools.rs`,
+`outliner.rs`, `channel_box.rs`, `merge.rs` (two programs on one profile), `shelf.rs`, `toolbox.rs`, `status_bar.rs`, `dialogs.rs`, `buttons.rs`,
 `widgets.rs` (registry), `query.rs` (protocol state), `theme.rs`.
 
 ## Public interfaces
@@ -66,12 +68,14 @@ DocumentId` (UUID), `ComponentId`, `ComponentKind`, `Aabb`, `Ray`, `Axis`, `Tran
 
 **mesh-topology** `PolyMesh` (cheap to clone, ids sorted and stable), `Adjacency`, `triangulate_face`,
 `check` (hard rules), `validate` (diagnosis), `stats`. Walks: `edge_loop edge_ring shell_faces
-boundary_edges grow shrink convert perimeter_edges shortest_path vertices_of`; `support(Walk)`.
+boundary_edges grow shrink convert perimeter_edges shortest_path vertices_of`; rows (`row.rs`):
+`row_between face_loops vertex_loops grow_row shrink_row`; `rim`; `support(Walk)`.
 
 **mesh-ops** Pure functions `(&PolyMesh, what, parameters) -> Result<OpOutput, OpError>`. `OpOutput` has the
 new mesh, an `IdMap` from old to new components, what to select, and notes; a note with `warning` means that
 something broke or did not happen as asked. `Primitive::build`;
-`support(Op)`.
+`support(Op)`. `boolean(a, b, b_to_a, kind) -> BooleanOutput` has one `IdMap` per operand; only
+`boolean/kernel.rs` knows which solid kernel is behind it.
 
 **mesh-scene** `Document`, `Node`, `Payload`, `Shape`; `Selection`, `SelectMode`, `SelectOp`;
 `CommandSpec`, `ParamSpec`, `CommandCall`, `Targets`, `CommandOutcome`, `CommandError`; and
@@ -98,8 +102,9 @@ impl Engine {
 &ViewTarget, &FrameInput)`, `pick_at`, `pick_rect`, `OverlayPrim`, `Gizmo::{hit_test, handle_anchor, geometry,
 begin_drag}`, `Drag::update`; `support(Feature)`. No egui widgets.
 
-**mesh-ui** `Shell::{dispatch, availability, ui, take_requests, profile, apply_profile, locate, *_dto}`,
-`widgets::all`.
+**mesh-ui** `Shell::{dispatch, availability, ui, take_requests, profile, apply_profile, enable_recovery, end_recovery,
+locate, *_dto}`,
+`merge_profile`, `widgets::all`.
 
 **mesh-control** `Method`, `Request`, `Response`, `ControlError`, the `*Dto` types, `Client`.
 
@@ -113,7 +118,7 @@ arguments into a `Plan`; `server.rs` carries plans out over a `Client`.
 
 1. Write the operation and set its `support()` entry.
 2. Add a `DocCommand` to the table in `mesh-scene/src/commands/`, or a `ShellCommand` to
-   `mesh-ui/src/commands.rs`: id, label, help, parameters, needs.
+   `mesh-ui/src/commands.rs` or `settings_commands.rs`: id, label, help, parameters, needs.
 3. Add `Run("the.id")` to `mesh-ui/src/menus.rs`, and a key to `keymap.rs` if it deserves one.
 
 The option square, help line, disabled reason, protocol and MCP access follow from that. Command and
@@ -149,7 +154,7 @@ JSON lines: one request per line, one response per line, in order. Version 1. Th
 | `ui.state` | | panes and cameras, tool, open windows, status and help line |
 | `ui.widgets` | prefix, label | id, label, kind, rect, enabled, reason, `covered_by`, value of what is on screen |
 | `ui.locate` | at | x, y in points |
-| `ui.pointer` | action, at, to, button, modifiers, steps | actions `move press release click double_click drag` |
+| `ui.pointer` | action, at, to, button, modifiers, steps, pause | actions `move press release click double_click drag`; `pause`: seconds before a press, by default too long for a double click |
 | `ui.scroll` `ui.key` `ui.text` | at, lines / key, action / text; modifiers | input results return the status line |
 | `ui.step` `ui.resize` | frames, seconds / width, height, pixels_per_point | resize is headless only |
 | `screenshot` | widget, path | PNG as base64, or written to a file |
@@ -213,6 +218,9 @@ Xvfb :97 -screen 0 1720x1080x24 -nolisten tcp &
 env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --profile none --control unix:/tmp/i7mesh.sock
 ```
 
+`scripts/package-windows.sh` builds the zip for Windows. `scripts/third-party.py` writes the names and licenses of all
+crates in it to `THIRD-PARTY.txt`, and paths of the build machine are kept out of the programs.
+
 ## Decisions
 
 - **Default sizes** suit small parts: primitives 20 mm, grid 120 mm from the origin, major lines every
@@ -238,9 +246,18 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 - **Selecting is not an undo step.** It has its own back and forward history; undo restores the selection
   that belonged to the edit. Cameras have a history per pane, layouts none.
 - **Clicks**: plain replaces, Shift toggles, Ctrl removes, Ctrl+Shift adds.
-- **Double click** takes the loop of an edge and the shell of a face or vertex. Shift + double click on an edge
-  that shares a ring with the only selected one takes the ring; otherwise Shift, Ctrl and Ctrl+Shift mean the
-  same as for a click.
+- **Double click** takes the loop of an edge and the shell of a face or vertex. Shift + double click on a second
+  component takes what lies between the one clicked before and this one: along a loop or across a ring for edges,
+  along a loop for vertices, in a row of four-sided faces for faces; on closed rows the shorter way. Direct
+  neighbors only give the direction, and the whole loop, ring or row is taken. Ctrl takes the same away. Two edges
+  without a common loop or ring add the loop of the second; two faces or vertices without a common row stay as they
+  are, with a message. After a whole loop there is no start, so the next Shift + double click adds another loop.
+  The second component may have been picked already: the row is taken all the same and other picks stay. Shift takes
+  something away only if the whole loop or shell was selected, or if the click before it dropped the first component.
+- **The double-click time** is 0.5 s from release to release and a preference (`double_click_time`), for the whole
+  program. The clicks of the protocol keep further apart than that unless they are one `double_click` or have a `pause`.
+- **Handles do not block double clicks**: a click that does not move one is passed on to what lies below if it is
+  part of a double click or has Shift or Ctrl.
 - **Shared shapes**: editing an instance edits all of them; `modify.make_unique` separates one. An
   occurrence pinned to a published revision separates by itself on the first edit, and keeps the published
   geometry when an unpinned occurrence of the same shape is edited.
@@ -260,11 +277,36 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
   survive a layout change.
 - **Extra mesh data** the existing format has no place for (hard edges, UVs, id counters) is in a separate
   optional record, `polygon-attributes.v1`, that old readers ignore. See FORMAT.md.
-- **Software rendering by default when headless**, so pictures do not depend on the machine's GPU.
-- **Settings** are read before the file on the command line is opened and written when the program ends, in a
-  window and, with an explicit `--profile`, headless. Sections a version does not know are kept. A file that
-  cannot be read is never overwritten. The size of the window is kept, its position is not, because the
+- **Software rendering by default when headless**, so pictures do not depend on the machine's GPU. One graphics
+  instance stays for as long as the program runs: tests make devices on many threads, and the Vulkan loader crashed
+  when the last instance went on one thread while another was being made.
+- **Settings** are read before the file on the command line is opened. A window writes them a second after a
+  change and at the end; headless, only with an explicit `--profile`, they are written after each request.
+  Sections a version does not know are kept. A file that cannot be read is copied to `profile.json.bad` (then
+  `.bad-2` and so on) before it is replaced; what can still be used of it is used, and the status line says so. A
+  file of a newer version is left alone, and nothing is saved in that session. Several programs can use one file:
+  each writes only what changed in it into the file as it is then (`merge.rs`), under a short lock on
+  `profile.json.lock`. Where two changed the same thing the later one counts, and a running program does not pick
+  up what another changed until its next start. Options that a version does not know stay. The size of the window is kept, its position is not, because the
   display may be gone.
+- **Preferences** are the options of the command `preferences.set`, so scripts, MCP and the window use the same
+  checks and store. They apply at once and are not undo steps. Grid and export options stay with their own
+  commands; the window shows them too, through `options.set`.
+- **The interface scale** ends where less than 640 x 400 points would be left, so no value locks anybody out.
+  Ctrl+0 is the normal size.
+- **The key map** saves what differs from the Classic Modeling keys, so keys that later versions add arrive, also
+  beside a list from version 0.1.0. A
+  binding is a key and how it is used: `W` (press), `Tap Space` (let go before it counts as held) or `Hold X`
+  (only while it is down). Taps and holds may share a key. Only tools, snapping and the hotbox can be held.
+- **A key that is taken** changes hands only after a question, or with `replace` in a script; Escape keeps it.
+  Escape, Enter and Tab have a fixed meaning, and Ctrl, Shift, Alt, Super and the lock keys cannot be used alone. A
+  key file is imported without the entries that cannot run here, and the status line names them.
+- **Option boxes open for every command.** The box says why it cannot run, and Create and Apply wake up when it can.
+  On shelf and toolbox buttons a double click or the context menu opens it. The first click of a double click on a
+  working button has already run it; that edit is undone when the box opens.
+- **Recovery copies** are in `recovery` beside the profile, one set of files per running program with a lock, so
+  two programs do not take each other's work. Saving, or a proper end, removes them. Recovered work counts as
+  unsaved, and saving it over a file that changed since asks first. The copy stays until then.
 - **MCP tools refuse to drop unsaved work** of the private copy without `discard: true`. Leaving an attached
   program never ends it. The copy in use ends only when the one from `launch` or `attach` answers; when that
   fails, the tool error has the reason and nothing has changed. `close_app` goes back to the settings the server
@@ -272,7 +314,7 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 - **Both programs come from `mesh-app`**, so that they are always built side by side and Cargo gives the tests
   both.
 - **Option boxes open in the corner of the panes that hides least** of the active pane, where the preview is, and
-  of other windows.
+  of other windows, or above or below one of those windows.
 - **A drag is told in the status line** with its total so far, in the display unit.
 - **Wires of dense meshes are drawn fainter** the closer their edges are on screen, so that a small selected
   object still shows its shape.
@@ -282,8 +324,20 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
   the surface, and a note says so. Extrude with an offset works the same way.
 - **Bevel width** is measured at right angles to the edge within each neighbouring face. Rounded bevels stay
   smooth; other new creases over 30 degrees become hard edges.
-- **Edge loops** also follow the outline of a face with five or more corners, so the rim of a capped cylinder is a
-  loop. This goes beyond a plain four-edge rule.
+- **The bevel of an outline in a flat face** keeps its width where a seam of that face ends at it, such as the seams
+  around a drilled hole: the corner goes where the two offset lines meet and not along the seam.
+- **Booleans** work on closed meshes. The first selected is the target: it keeps its name, place, pivot and hierarchy,
+  and the others are applied to it one after the other. Menu, shelf and option box name the target, and
+  while the pointer is on one of them or the box is open, the panes emphasize and label it in place of the object
+  selected last. With Keep the others are only read: they may be locked, and their saved sets stay with them. The
+  solid kernel is described [below](#the-solid-kernel).
+- **Rims** of holes, bosses and caps have a command of their own, `select.rim`, because three or five edges meet in
+  their corners and a loop ends there. It follows hard edges as long as they do not fork, else the outline of the flat
+  surface beside the edge: the one with the hole in it, or the one that turns least. Where both sides are alike, as on a
+  plain box, it asks for faces. A double click still takes the loop only, and says so when there is a rim.
+- **Edge loops** go on only through vertices with four edges and faces all around; a border edge takes its whole
+  border. The rim of a cylinder whose cap is one polygon has three edges in every vertex, so it is not a loop:
+  select the cap and use Perimeter Edges. A cap with another ring in it makes the rim a loop.
 - **Growing** goes through shared faces: one vertex becomes a 3 x 3 patch, and shrinking undoes it.
 - **Extrude** moves along the common direction of the region. A whole closed shell is refused with the advice to
   turn off Keep faces together.
@@ -301,8 +355,49 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
   clicks nor block them, but can be snapped to.
 - **Saving** writes a temporary file, reads it back with all checks, compares it with the scene and only then
   replaces the old file. Records of other programs are kept.
-- **Exports** are +Y up. Slicers that expect +Z up show the part lying on its side.
+- **Exports** are +Y up unless `up` is `z`, which turns the part for programs that expect +Z up.
 - **Reversed depth** with an infinite far plane; the scene can lie far from the origin.
+
+## The solid kernel
+
+Booleans use [manifold-rust](https://crates.io/crates/manifold-rust) 0.19 (Apache-2.0), a port of the Manifold
+library to safe Rust. Candidates were built and run in December 2026 over 19 families of pairs with all three
+operations: apart, touching, flush, enclosed, equal, turned, several parts, self-crossing, inside out. Every result
+had to be closed and to have the analytic volume.
+
+| Crate | License | Wrong results | |
+|---|---|---|---|
+| manifold-rust 0.19.10 | Apache-2.0 | 3 | all with an inside-out operand, which is turned before the kernel sees it |
+| boolmesh 0.2.3, golf_boolmesh 0.3.0 | MPL-2.0 | 6 each | also fail on meshes that cross themselves; an empty result is an error |
+| csgrs 0.20.1 | MIT | 34 | leaves open edges at T-junctions, slow; depends on a withdrawn crate |
+| manifold3d, manifold-csg | Apache-2.0 | not run | C++, fetched and built with cmake; hard to build for Windows from Linux |
+
+Two more reasons: it says for every triangle which face it comes from, and it has a second engine with exact
+numbers for input that rounding would spoil. Everything about it is in `mesh-ops/src/boolean/kernel.rs`. A kernel that
+takes and returns triangles with a tag can replace it there.
+
+What is done around it:
+
+- **Before.** Open meshes and those with faces that disagree about the outside are refused by name, with the number of
+  edges. A mesh that is inside out is turned first of all, with a warning. Planes of both meshes that only rounding keeps apart
+  (1e-8 of the size) are made equal.
+- **Check.** Every triangle of the result has to lie in the plane of the face it is said to come from. If not, the exact
+  engine tries, and if that fails too the command is refused. Of 16000 random pairs, most with planes in common, this
+  happened with one.
+- **Common surface.** Where both have the same surface, it is the target's, with its faces and edges. The fast engine
+  settles such a tie by moving one mesh by next to nothing along the axes, so it is tried once and once mirrored; only
+  when edges of the target are missing both times does the exact engine run, which keeps them all but takes ten times
+  as long or more. With over 20000 triangles in both meshes the exact one is not asked for that: the result has the
+  right shape, faces of the other mesh replace some of the target's in the common surface, and a warning says so.
+- **Faces.** Triangles of one source face become polygons again. Faces have no inner loops, so one with holes is cut
+  into simple polygons by short seams, two per hole at most. Faces that end up in one plane stay separate. If polygons
+  do not close or change the volume, the triangles are kept as they are.
+- **Ids.** What is left of the target keeps its ids. Of a face that was cut the largest piece keeps the id, and a
+  shortened edge is a new one. All else, everything of the other mesh included, gets new ids in the order of the faces it
+  lies on, the target's first. The same input gives the same ids. Saved sets follow both meshes.
+- **Attributes.** Every face lies in one source face and takes its material and UVs. Hard edges stay hard; new edges
+  are hard where the surface turns by more than 30 degrees.
+- **Time.** It runs in the interface thread like other edits, and gives up after 60 seconds.
 
 ## Commands
 
@@ -365,19 +460,24 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 | `edit_mesh.split_edge` | document | ratio, count | works |
 | `file.capture_view` | shell | path, overwrite, scale, grid, pane | works |
 | `file.clear_recent` | shell |  | works |
+| `file.discard_recovered` | shell | id* | works |
 | `file.export_3mf` | shell |  | planned |
 | `file.export_glb` | shell |  | planned |
-| `file.export_obj` | shell | path, overwrite, unit, selected_only | works |
-| `file.export_stl` | shell | path, overwrite, unit, selected_only, ascii | works |
+| `file.export_obj` | shell | path, overwrite, unit, up, selected_only | works |
+| `file.export_stl` | shell | path, overwrite, unit, up, selected_only, ascii | works |
 | `file.import_obj` | shell | path, unit | works |
 | `file.import_stl` | shell |  | planned |
 | `file.new` | shell | discard | works |
 | `file.open` | shell | path, discard | works |
 | `file.quit` | shell | discard | works |
+| `file.recover` | shell | id, discard | works |
 | `file.save` | shell | overwrite | works |
 | `file.save_as` | shell | path, overwrite | works |
 | `keys.bind` | shell | keys*, command*, params, instead_of, replace | works |
-| `keys.reset` | shell |  | works |
+| `keys.export` | shell | path, overwrite | works |
+| `keys.import` | shell | path | works |
+| `keys.list` | shell |  | works |
+| `keys.reset` | shell | command, params, replace | works |
 | `keys.unbind` | shell | keys* | works |
 | `layout.four` | shell |  | works |
 | `layout.single` | shell |  | works |
@@ -385,9 +485,9 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 | `layout.two_side` | shell |  | works |
 | `layout.two_stacked` | shell |  | works |
 | `measure.selection` | document |  | works |
-| `mesh.boolean_difference` | document | keep | planned |
-| `mesh.boolean_intersection` | document | keep | planned |
-| `mesh.boolean_union` | document | keep | planned |
+| `mesh.boolean_difference` | document | keep | works |
+| `mesh.boolean_intersection` | document | keep | works |
+| `mesh.boolean_union` | document | keep | works |
 | `mesh.cleanup` | document | distance | works |
 | `mesh.combine` | document |  | works |
 | `mesh.fill_holes` | document |  | works |
@@ -407,10 +507,14 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 | `modify.match_transform` | document | translate, rotate, scale | works |
 | `modify.reset` | document |  | works |
 | `modify.set_pivot` | document | position* | works |
+| `options.reset` | shell | command* | works |
+| `options.set` | shell | command*, params* | works |
 | `outliner.expand` | shell | open* | works |
 | `outliner.rename` | shell |  | works |
 | `panel.toggle` | shell | panel* | works |
-| `preferences.set` | shell | handle_size, snap_follows_grid, snap_step, rotate_step, scale_step, marquee_encloses, navigation, hotbox_delay, marking_delay, scrub_speed | works |
+| `preferences.get` | shell |  | works |
+| `preferences.reset` | shell | page | works |
+| `preferences.set` | shell | ui_scale, theme, accent, tooltip_delay, double_click_time, hotbox_delay, marking_delay, scrub_speed, background_color, grid_color, wire_color, selection_color, hover_color, navigation, orbit_drag, pan_drag, zoom_drag, orbit_speed, zoom_speed, wheel_reversed, zoom_to_pointer, handle_size, handle_reach, snap_follows_grid, snap_step, rotate_step, scale_step, snap_reach, pick_reach, marquee_encloses, hover_highlight, double_click_extends, new_scene_unit, autosave_minutes, open_last, recent_limit | works |
 | `project.browse` | shell |  | planned |
 | `project.connect` | shell |  | planned |
 | `project.promote` | shell |  | planned |
@@ -423,22 +527,28 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 | `select.delete_set` | document | name* | works |
 | `select.edge_loop` | document |  | works |
 | `select.edge_ring` | document |  | works |
+| `select.face_loop` | document |  | works |
 | `select.forward` | document |  | works |
 | `select.grow` | document |  | works |
+| `select.grow_loop` | document |  | works |
 | `select.hierarchy` | document |  | works |
 | `select.instances` | document |  | works |
 | `select.invert` | document |  | works |
 | `select.load_set` | document | name*, op | works |
+| `select.loop_between` | document |  | works |
 | `select.mode` | document | mode* | works |
 | `select.perimeter` | document |  | works |
+| `select.rim` | document |  | works |
 | `select.save_set` | document | name* | works |
 | `select.set` | document | items*, op | works |
 | `select.shell` | document |  | works |
 | `select.shortest_path` | document | by_length | works |
 | `select.shrink` | document |  | works |
+| `select.shrink_loop` | document |  | works |
 | `select.similar` | document | by, angle, tolerance | works |
 | `select.toggle_mode` | document |  | works |
 | `select.uv_mode` | shell |  | planned |
+| `select.vertex_loop` | document |  | works |
 | `select.walk_down` | document |  | works |
 | `select.walk_next` | document |  | works |
 | `select.walk_previous` | document |  | works |
@@ -489,6 +599,7 @@ env -u WAYLAND_DISPLAY DISPLAY=:97 target/debug/i7mesh --adapter software --prof
 | `window.hotbox` | shell |  | works |
 | `window.marking_menu` | shell |  | works |
 | `window.options` | shell | command* | works |
-| `window.preferences` | shell |  | works |
-| `window.shortcuts` | shell |  | works |
+| `window.preferences` | shell | page | works |
+| `window.shortcuts` | shell | search | works |
 | `window.tear_off` | shell | menu* | works |
+| `window.ui_scale` | shell | step* | works |

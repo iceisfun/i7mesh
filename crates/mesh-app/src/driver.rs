@@ -39,8 +39,8 @@ pub enum Step {
 }
 
 const FRAME: f64 = 1.0 / 60.0;
-/// Longer than the double-click time, so that separate clicks stay separate.
-const CLICK_PAUSE: f64 = 0.4;
+/// Between separate clicks, on top of the double-click time, so that they stay separate.
+const CLICK_PAUSE: f64 = 0.1;
 
 /// The simulated hand: where the pointer is and which modifier keys are held.
 #[derive(Clone, Debug, Default)]
@@ -191,9 +191,9 @@ impl Driver {
     fn frames(&self, m: Modifiers, lists: Vec<Vec<Event>>) -> Step {
         let mut frames: Vec<InputFrame> = lists.into_iter().map(|events| InputFrame { events, seconds: FRAME }).collect();
         if m != self.held {
-            let change = |m| InputFrame { events: vec![Event::ModifiersChanged(m)], seconds: FRAME };
-            frames.insert(0, change(m));
-            frames.push(change(self.held));
+            let change = |from, to| InputFrame { events: change(from, to), seconds: FRAME };
+            frames.insert(0, change(self.held, m));
+            frames.push(change(m, self.held));
         }
         Step::Frames { frames, answer: None }
     }
@@ -223,13 +223,17 @@ impl Driver {
                 list.push(press(end, false));
             }
         }
+        if p.pause.is_some_and(|s| !(0.0..=10.0).contains(&s)) {
+            return Err(bad("'pause' is at most 10 seconds"));
+        }
         self.pointer = end;
         let mut step = self.frames(m, list);
         if let Step::Frames { frames, .. } = &mut step
             && matches!(p.action, PointerAction::Press | PointerAction::Click | PointerAction::DoubleClick | PointerAction::Drag)
             && let Some(first) = frames.first_mut()
         {
-            first.seconds = CLICK_PAUSE;
+            let apart = || ctx.options(|o| o.input_options.max_double_click_delay) + CLICK_PAUSE;
+            first.seconds = p.pause.map_or_else(apart, f64::from).max(FRAME);
         }
         Ok(step)
     }
@@ -242,16 +246,15 @@ impl Driver {
             _ => None,
         };
         if let Some(k) = held {
-            let one = modifier(k);
+            let (one, before) = (modifier(k), self.held);
             match action {
                 KeyAction::Press => self.held |= one,
                 KeyAction::Release => self.held = without(self.held, k),
                 KeyAction::Tap => {
-                    let on = vec![Event::ModifiersChanged(self.held | one)];
-                    return Ok(self.frames(self.held, vec![on, vec![Event::ModifiersChanged(self.held)]]));
+                    return Ok(self.frames(self.held, vec![change(before, before | one), change(before | one, before)]));
                 }
             }
-            return Ok(self.frames(self.held, vec![vec![Event::ModifiersChanged(self.held)]]));
+            return Ok(self.frames(self.held, vec![change(before, self.held)]));
         }
         let key = Key::from_name(name).ok_or_else(|| bad(format!("there is no key '{name}'")))?;
         if action == KeyAction::Press {
@@ -278,6 +281,18 @@ impl Driver {
             },
         ))
     }
+}
+
+/// What the window system says when modifiers go down and up: they are also keys of their own.
+fn change(from: Modifiers, to: Modifiers) -> Vec<Event> {
+    let keys = [(from.ctrl, to.ctrl, Key::ControlLeft), (from.shift, to.shift, Key::ShiftLeft), (from.alt, to.alt, Key::AltLeft)];
+    let mut events: Vec<Event> = keys
+        .into_iter()
+        .filter(|(was, is, _)| was != is)
+        .map(|(_, pressed, key)| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: from })
+        .collect();
+    events.push(Event::ModifiersChanged(to));
+    events
 }
 
 fn modifier(m: Modifier) -> Modifiers {

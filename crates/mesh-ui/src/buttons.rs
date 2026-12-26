@@ -1,3 +1,4 @@
+use crate::keymap::with_keys;
 use crate::widgets::Tag;
 use crate::{Shell, icons, theme};
 use egui::{Align2, Button, FontId, Rect, Response, Sense, StrokeKind, Ui, Vec2};
@@ -25,7 +26,19 @@ pub(crate) enum Face<'a> {
     IconAndText(&'a str, &'a str),
 }
 
+/// An edit made by the click on a button.
+pub(crate) struct ButtonEdit {
+    id: String,
+    /// The state after it.
+    revision: u64,
+    /// The time of the click.
+    time: f64,
+}
+
 /// A button that runs a command: shelf, toolbox and status line. The caller may add a context menu.
+///
+/// With `opens`, a double click opens the option box, also while the command cannot run. A button of a
+/// command that runs has done so at the first click; that edit is taken back.
 pub(crate) fn command_button(
     shell: &mut Shell,
     ui: &mut Ui,
@@ -33,9 +46,11 @@ pub(crate) fn command_button(
     face: Face<'_>,
     call: &CommandCall,
     size: Vec2,
+    opens: bool,
 ) -> Response {
     let call = &shell.suited(call.clone());
-    let (label, help) = match shell.registry().get(&call.command) {
+    let spec = shell.registry().get(&call.command).copied();
+    let (label, help) = match &spec {
         Some(s) => (s.label, s.help),
         None => (call.command.as_str(), "This command is not installed"),
     };
@@ -44,49 +59,112 @@ pub(crate) fn command_button(
     let reason = availability.reason.as_deref();
     let keys = shell.keymap().shortcuts(&call.command, &call.params);
     let on = checked == Some(true);
+    // One that has no options and runs is simply run again.
+    let opens = opens && spec.is_some_and(|s| reason.is_some() || s.has_options() || has_page(s.id));
     let r = match face {
         Face::Text(text) => {
             let button = Button::new(text).wrap_mode(egui::TextWrapMode::Extend).selected(on).min_size(size);
             ui.add_enabled(availability.enabled, button)
         }
-        Face::Icon(icon) => drawn(ui, availability.enabled, on, size, icon, ""),
-        Face::IconAndText(icon, text) => drawn(ui, availability.enabled, on, size, icon, text),
+        Face::Icon(icon) => drawn(ui, availability.enabled, on, size, icon, "", label),
+        Face::IconAndText(icon, text) => drawn(ui, availability.enabled, on, size, icon, text, label),
     };
+    let more = if opens { "\nDouble click for the options" } else { "" };
     let r = r
         .tag_with(id, label, "button", reason, checked.map_or(Value::Null, Into::into))
-        .help(&reason.map_or_else(|| help.to_owned(), |why| format!("{label}: {why}")));
-    let tip = if keys.is_empty() { format!("{label}\n{help}") } else { format!("{label} ({})\n{help}", keys.join(", ")) };
-    let r = r.on_hover_text(tip).on_disabled_hover_text(format!("{label}\n{}", reason.unwrap_or_default()));
-    if r.clicked() {
-        shell.dispatch(call).ok();
+        .help(&reason.map_or_else(|| with_keys(help, &keys), |why| format!("{label}: {why}")));
+    let title = with_keys(label, &keys);
+    let r = match reason {
+        Some(why) => {
+            let tip = format!("{title}\n{help}\nNot now: {why}{more}");
+            r.on_hover_text(&tip).on_disabled_hover_text(tip)
+        }
+        None => r.on_hover_text(format!("{title}\n{}{more}", shell.help_with_order(&call.command, help))),
+    };
+    if r.contains_pointer() {
+        shell.points_at(&call.command);
+    }
+    let now = ui.input(|i| i.time);
+    let clicks = clicks(&r);
+    if opens && clicks == 2 {
+        let first = shell.button_edit.take().filter(|e| e.id == id && now - e.time <= shell.prefs.double_click_time);
+        if first.is_some_and(|e| e.revision == shell.engine().revision()) {
+            shell.dispatch(&CommandCall::new("edit.undo")).ok();
+        }
+        shell.open_options_of(&call.command);
+    } else if clicks > 0 && !(opens && clicks > 2) {
+        // Only the click right before a double click can be taken back, not an earlier edit.
+        shell.button_edit = None;
+        match reason {
+            Some(why) => shell.warn(format!("{label}: {why}")),
+            None => {
+                let before = shell.engine().committed().doc.clone();
+                shell.run_or_ask(call);
+                let edited = shell.engine().undo_restores(&before);
+                let revision = shell.engine().revision();
+                shell.button_edit = edited.then(|| ButtonEdit { id: id.to_owned(), revision, time: now });
+            }
+        }
     }
     r
 }
 
-fn drawn(ui: &mut Ui, enabled: bool, on: bool, size: Vec2, icon: &str, text: &str) -> Response {
-    let has_icon = icons::exists(icon);
-    // As one widget and not in a child area, which would not go to the next row when this one is full.
-    ui.add_enabled(enabled, |ui: &mut Ui| {
-        let font = FontId::proportional(if has_icon { 10.5 } else { 12.5 });
-        let wide = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::ACCENT).size().x + 8.0;
-        let (rect, r) = ui.allocate_exact_size(egui::vec2(size.x.max(wide), size.y), Sense::click());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
-        let look = ui.style().interact_selectable(&r, on);
-        if on || r.hovered() || r.is_pointer_button_down_on() {
-            ui.painter().rect(rect, look.corner_radius, look.weak_bg_fill, look.bg_stroke, StrokeKind::Inside);
-        }
-        let color = if enabled { look.fg_stroke.color } else { look.fg_stroke.color.gamma_multiply(0.42) };
-        if !has_icon {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
-        } else if text.is_empty() {
-            icons::paint(ui.painter(), rect.shrink(4.0), icon, color);
-        } else {
-            let (picture, words) = rect.split_top_bottom_at_y(rect.bottom() - 14.0);
-            icons::paint(ui.painter(), Rect::from_min_max(picture.min + egui::vec2(3.0, 4.0), picture.max), icon, color);
-            ui.painter().text(words.center(), Align2::CENTER_CENTER, text, font, color);
-        }
-        r
+/// 1 for a click on this control in this frame, 2 for the second one of a double click, and so on.
+/// egui counts by time first and looks at the place of the last two clicks only: a quick click
+/// elsewhere before a double click makes that a triple one.
+pub(crate) fn clicks(r: &Response) -> u32 {
+    if !r.clicked() {
+        return 0;
+    }
+    let key = egui::Id::unique("clicks on one control");
+    let quick = r.double_clicked() || r.triple_clicked();
+    r.ctx.data_mut(|d| {
+        let last: (egui::Id, u32) = d.get_temp(key).unwrap_or((key, 0));
+        let n = if quick && last.0 == r.id { last.1 + 1 } else { 1 };
+        d.insert_temp(key, (r.id, n));
+        n
     })
+}
+
+/// The manipulator tools have their settings in the preferences.
+fn has_page(command: &str) -> bool {
+    matches!(command, "tool.select" | "tool.move" | "tool.rotate" | "tool.scale")
+}
+
+impl Shell {
+    /// Where the settings of a button are: its option box, or a page of the preferences.
+    pub(crate) fn open_options_of(&mut self, command: &str) {
+        let page = match command {
+            "tool.select" => "selection",
+            c if has_page(c) => "manipulators",
+            _ => return self.open_options(command),
+        };
+        self.open_preferences(Some(page));
+    }
+}
+
+/// Takes clicks also when it is disabled, so that it can say why.
+fn drawn(ui: &mut Ui, enabled: bool, on: bool, size: Vec2, icon: &str, text: &str, name: &str) -> Response {
+    let has_icon = icons::exists(icon);
+    let font = FontId::proportional(if has_icon { 10.5 } else { 12.5 });
+    let wide = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::of(ui.ctx()).accent).size().x + 8.0;
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(size.x.max(wide), size.y), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, if text.is_empty() { name } else { text }));
+    let look = ui.style().interact_selectable(&r, on);
+    if on || r.has_focus() || enabled && (r.hovered() || r.is_pointer_button_down_on()) {
+        ui.painter().rect(rect, look.corner_radius, look.weak_bg_fill, look.bg_stroke, StrokeKind::Inside);
+    }
+    let color = if enabled { look.fg_stroke.color } else { ui.visuals().text_color().gamma_multiply(0.42) };
+    if !has_icon {
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    } else if text.is_empty() {
+        icons::paint(ui.painter(), rect.shrink(4.0), icon, color);
+    } else {
+        let (picture, words) = rect.split_top_bottom_at_y(rect.bottom() - 14.0);
+        icons::paint(ui.painter(), Rect::from_min_max(picture.min + egui::vec2(3.0, 4.0), picture.max), icon, color);
+        ui.painter().text(words.center(), Align2::CENTER_CENTER, text, font, color);
+    }
+    r
 }
 
 /// A small button that is only an icon and runs no command by itself.

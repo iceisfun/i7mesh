@@ -26,6 +26,7 @@ fn example(command: &str, p: &ParamDto) -> Option<Value> {
         "text" => json!("Example"),
         _ if command == "shape.set_param" => json!(0.005),
         "json" if named("items") => json!({"nodes": ["Box1"]}),
+        "json" if command == "options.set" => json!({"width": 0.03}),
         _ => return None,
     })
 }
@@ -79,6 +80,19 @@ fn lead_in(app: &mut App, command: &str) {
         }
         "shelf.pin" | "shelf.remove" | "shelf.move" => ("shelf.reset", json!({})),
         "select.border" | "edit_mesh.extrude_edges" | "edit_mesh.fill_hole" => return some_edges(app, 1, true),
+        "mesh.boolean_intersection" => {
+            // The boxes stand apart; what they share would be nothing.
+            let params = json!({"translate": [0.01, 0.01, 0]});
+            app.ok("command.run", json!({"command": "transform.set", "params": params, "targets": {"nodes": ["Box2"]}}));
+            return;
+        }
+        "select.rim" => {
+            // A plain box has none.
+            app.run("create.cylinder", json!({"name": "Round"}));
+            let edge = app.mesh("Round").edges[0].id;
+            app.run("select.set", json!({"items": {"nodes": ["Round"], "edges": [edge]}}));
+            return;
+        }
         "edit_mesh.bridge" => return some_edges(app, 2, true),
         "edit_mesh.insert_loop" | "edit_mesh.slide_edge" => return some_edges(app, 1, false),
         _ => return,
@@ -171,8 +185,8 @@ fn sweep(all: &[CommandDto], state: &str) -> (BTreeSet<String>, BTreeMap<String,
     (worked, refused, problems)
 }
 
-/// Undo is used on every other command.
-const NOT_ALONE: &[&str] = &["edit.undo", "file.quit"];
+/// Undo is used on every other command. Deleting a recovered copy needs a crash before it.
+const NOT_ALONE: &[&str] = &["edit.undo", "file.quit", "file.discard_recovered"];
 
 #[test]
 fn every_command_works_or_says_why_not_and_undo_restores_everything() {
@@ -256,7 +270,7 @@ fn try_controls(state: &str) -> (usize, Vec<String>, Vec<String>) {
             return clean(app);
         }
         app.run("file.new", json!({"discard": true}));
-        for command in ["shelf.reset", "keys.reset", "tool.select", "layout.four"] {
+        for command in ["shelf.reset", "keys.reset", "preferences.reset", "tool.select", "layout.four"] {
             app.run(command, json!({}));
         }
         for (panel, part) in [("shelf", "shelf.tab.0"), ("toolbox", "tool.select"), ("outliner", "panel.outliner.filter")] {
@@ -331,6 +345,20 @@ fn try_controls(state: &str) -> (usize, Vec<String>, Vec<String>) {
     let commands: Vec<CommandDto> = app.get("command.list", json!({}));
     for (c, keys) in commands.iter().flat_map(|c| c.shortcuts.iter().map(move |k| (c, k))) {
         reset(&mut app);
+        let (how, keys) = keys.rsplit_once(' ').unwrap_or(("", keys));
+        if how == "Hold" {
+            // It lights a button, changes the tool or opens a window, and only for as long as it is down.
+            let look = |app: &mut App| (app.widget("status.tool"), app.ui().windows);
+            let before = look(&mut app);
+            app.ok("ui.key", json!({"key": keys, "action": "press"}));
+            app.ok("ui.step", json!({"frames": 30, "seconds": 0.02}));
+            let during = look(&mut app);
+            app.ok("ui.key", json!({"key": keys, "action": "release"}));
+            if during == before || look(&mut app) != before {
+                problems.push(format!("holding {keys} for {}: {before:?} {during:?}", c.id));
+            }
+            continue;
+        }
         let mut parts: Vec<String> = keys.split('+').map(str::to_lowercase).collect();
         let key = keys.rsplit('+').next().unwrap();
         parts.pop();

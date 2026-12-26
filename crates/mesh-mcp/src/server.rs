@@ -273,7 +273,9 @@ impl Server {
 
     fn click(&mut self, id: &str, mut params: Map<String, Value>) -> Result<Value, String> {
         let w = self.widget(id)?.ok_or_else(|| format!("there is no widget '{id}' on screen; find_widgets lists them"))?;
-        if !w.enabled {
+        // These open the options of a button, which also exist while its command cannot run.
+        let opens = params.get("action") == Some(&json!("double_click")) || params.get("button") == Some(&json!("right"));
+        if !w.enabled && !(opens && ["shelf.", "tool."].iter().any(|p| id.starts_with(p))) {
             return Err(format!("'{id}' is disabled: {}", w.reason.as_deref().unwrap_or("it gives no reason")));
         }
         params.insert("at".into(), json!({"widget": id}));

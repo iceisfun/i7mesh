@@ -1,5 +1,5 @@
 use crate::{StoreError, atomic};
-use mesh_core::{CornerId, DAffine3, DVec2, DVec3, EdgeId, LengthUnit, NodeId, VertexId};
+use mesh_core::{CornerId, DAffine3, DMat3, DVec2, DVec3, EdgeId, LengthUnit, NodeId, VertexId};
 use mesh_scene::Document;
 use mesh_topology::{Face, PolyMesh, triangulate_face};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,14 +15,49 @@ pub enum ExportScope {
     Nodes(Vec<NodeId>),
 }
 
+/// Which axis of the file points up. The scene is turned to match, so that a part stands as it did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpAxis {
+    /// As in the scene; usual for games and animation.
+    #[default]
+    Y,
+    /// Usual for slicers and CAD programs.
+    Z,
+}
+
+impl UpAxis {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "y" => Some(UpAxis::Y),
+            "z" => Some(UpAxis::Z),
+            _ => None,
+        }
+    }
+    const fn letter(self) -> char {
+        match self {
+            UpAxis::Y => 'Y',
+            UpAxis::Z => 'Z',
+        }
+    }
+    /// From the scene to the file: a turn about X, never a mirror.
+    fn turn(self) -> DAffine3 {
+        match self {
+            UpAxis::Y => DAffine3::IDENTITY,
+            UpAxis::Z => DAffine3::from_mat3(DMat3::from_cols(DVec3::X, DVec3::Z, DVec3::NEG_Y)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ObjOptions {
     pub unit: LengthUnit,
+    pub up: UpAxis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StlOptions {
     pub unit: LengthUnit,
+    pub up: UpAxis,
     /// Binary when false.
     pub ascii: bool,
 }
@@ -49,7 +84,7 @@ struct Item<'a> {
     mirrored: bool,
 }
 
-fn collect<'a>(doc: &'a Document, scope: &ExportScope, r: &mut ExportReport) -> Result<Vec<Item<'a>>, StoreError> {
+fn collect<'a>(doc: &'a Document, scope: &ExportScope, up: UpAxis, r: &mut ExportReport) -> Result<Vec<Item<'a>>, StoreError> {
     let mut wanted = HashSet::new();
     let mut hidden = 0;
     match scope {
@@ -79,7 +114,7 @@ fn collect<'a>(doc: &'a Document, scope: &ExportScope, r: &mut ExportReport) -> 
     for (depth, n) in doc.walk() {
         let Some(mesh) = doc.mesh_of(n.id).filter(|m| wanted.contains(&n.id) && !m.faces().is_empty()) else { continue };
         nested |= depth > 0;
-        let world = doc.world_matrix(n.id);
+        let world = up.turn() * doc.world_matrix(n.id);
         let det = world.matrix3.determinant();
         if !world.is_finite() || det == 0.0 {
             return Err(StoreError::CannotExport(format!("'{}' has a singular placement", n.name)));
@@ -145,7 +180,7 @@ fn write_file(path: &Path, r: &mut ExportReport, body: impl FnOnce(&mut dyn Writ
 /// good. Edges without a face become `l` lines.
 pub fn export_obj(doc: &Document, scope: &ExportScope, path: &Path, o: &ObjOptions) -> Result<ExportReport, StoreError> {
     let mut r = ExportReport::default();
-    let items = collect(doc, scope, &mut r)?;
+    let items = collect(doc, scope, o.up, &mut r)?;
     r.vertices = items.iter().map(|i| i.mesh.vertices().len()).sum();
     r.faces = items.iter().map(|i| i.mesh.faces().len()).sum();
     let slots: BTreeSet<u32> = items.iter().flat_map(|i| i.mesh.faces()).map(|f| f.material).collect();
@@ -155,7 +190,7 @@ pub fn export_obj(doc: &Document, scope: &ExportScope, path: &Path, o: &ObjOptio
         r.warnings.push("materials are written by name only, without colors".into());
     }
     write_file(path, &mut r, |w| {
-        writeln!(w, "# i7mesh\n# 1 unit = 1 {}, Y up", o.unit.symbol())?;
+        writeln!(w, "# i7mesh\n# 1 unit = 1 {}, {} up", o.unit.symbol(), o.up.letter())?;
         let (mut v0, mut t0, mut n0) = (1, 1, 1);
         for item in &items {
             writeln!(w, "o {}", item.name)?;
@@ -290,7 +325,7 @@ fn corner_normals(mesh: &PolyMesh) -> HashMap<CornerId, DVec3> {
 /// World-space triangles with outward normals, also under a mirrored placement.
 pub fn export_stl(doc: &Document, scope: &ExportScope, path: &Path, o: &StlOptions) -> Result<ExportReport, StoreError> {
     let mut r = ExportReport::default();
-    let items = collect(doc, scope, &mut r)?;
+    let items = collect(doc, scope, o.up, &mut r)?;
     let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
     let mut flat = 0;
     for item in &items {

@@ -32,6 +32,9 @@ bytemuck = { version = "1.25", features = ["derive"] }
 base64 = "0.22"
 tempfile = "3.27"
 
+# The solid kernel; only mesh-ops/src/boolean/kernel.rs uses it.
+manifold-rust = { version = "0.19.10", default-features = false }
+
 # UI family. These move together: egui-wgpu decides the wgpu major, so wgpu is only ever reached
 # through `egui_wgpu::wgpu`.
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts", "serde"] }

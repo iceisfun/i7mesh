@@ -59,7 +59,8 @@ impl Headless {
     fn frame(&mut self, f: InputFrame) -> bool {
         self.time += f.seconds;
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            // In points of the interface, which has a scale of its own.
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size / self.ctx.zoom_factor())),
             max_texture_side: Some(self.gpu.device.limits().max_texture_dimension_2d as usize),
             time: Some(self.time),
             events: f.events,
@@ -70,6 +71,8 @@ impl Headless {
             v.native_pixels_per_point = Some(self.scale);
         }
         let mut out = self.ctx.run_ui(input, |ui| self.shell.ui(ui, &self.gpu));
+        // Its thread runs by the clock on the wall.
+        self.shell.finish_recovery_copy();
         let mut renderer = self.gpu.renderer.write();
         for (id, images) in out.textures_delta.set.drain() {
             for image in images {
@@ -138,7 +141,7 @@ impl Headless {
         let internal = |e: String| ControlError::new("internal", e);
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let ppp = self.ctx.pixels_per_point();
-        let size = [self.size.x * ppp, self.size.y * ppp].map(|v| v.round().max(1.0) as u32);
+        let size = [self.size.x * self.scale, self.size.y * self.scale].map(|v| v.round().max(1.0) as u32);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("window"),
             size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -177,12 +180,14 @@ impl Headless {
         RgbaImage::from_raw(size[0], size[1], data).ok_or_else(|| internal("wrong image size".into()))
     }
 
-    /// Answers requests until `shutdown`, File > Quit, or the end of the input.
-    pub fn serve(&mut self, requests: &Receiver<Incoming>) {
+    /// Answers requests until `shutdown`, File > Quit, or the end of the input. `after` runs before each
+    /// answer goes out.
+    pub fn serve(&mut self, requests: &Receiver<Incoming>, mut after: impl FnMut(&mut Shell)) {
         while !self.done {
             match requests.recv() {
                 Ok(Incoming::Request { client, request, reply }) => {
                     let result = self.call_from(client, request.method);
+                    after(&mut self.shell);
                     // A client that has gone away does not need the answer.
                     let _ = reply.send(Response::new(request.id, result));
                 }
@@ -193,5 +198,73 @@ impl Headless {
                 Err(_) => break,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton};
+    use mesh_control::Request;
+
+    fn call(app: &mut Headless, method: &str, params: Value) -> Value {
+        let line = json!({"id": 1, "method": method, "params": params}).to_string();
+        app.call(Request::parse(&line).unwrap().method).unwrap()
+    }
+
+    /// Quick clicks with a hand that is not quite still. Over the protocol there is a pause before
+    /// every click.
+    fn clicks(app: &mut Headless, places: &[Pos2]) -> usize {
+        app.frame(InputFrame { events: vec![Event::PointerMoved(places[0])], seconds: 1.0 });
+        for pos in places {
+            for pressed in [true, false] {
+                let press =
+                    Event::PointerButton { pos: *pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                // The hand moves a little while the button is down.
+                let events = vec![Event::PointerMoved(*pos), press, Event::PointerMoved(*pos + Vec2::new(1.5, 1.0))];
+                app.frame(InputFrame { events, seconds: 0.03 });
+            }
+        }
+        app.settle();
+        call(app, "selection.get", json!({}))["components"].as_array().unwrap().len()
+    }
+
+    #[test]
+    fn quick_clicks_of_an_unsteady_hand() {
+        for tool in ["tool.select", "tool.move", "tool.rotate", "tool.scale"] {
+            let mut app = Headless::new([1400.0, 880.0], 1.0, Adapter::Auto).unwrap();
+            let run = |app: &mut Headless, c: &str, p: Value| call(app, "command.run", json!({"command": c, "params": p}));
+            run(&mut app, "create.plane", json!({"width": "60 mm", "depth": "60 mm", "sub_width": 6, "sub_depth": 6}));
+            run(&mut app, "view.frame_all", json!({"all_panes": true}));
+            run(&mut app, "select.mode", json!({"mode": "edge"}));
+            run(&mut app, tool, json!({}));
+            let before = call(&mut app, "mesh.get", json!({"node": "Plane1"}));
+            // An edge inside the plane that runs along x: both ends in the middle column of vertices.
+            let near = |p: &Value, x: f64, z: f64| {
+                let at = |i: usize| p["position"][i].as_f64().unwrap();
+                (at(0) - x).abs() < 1e-9 && (at(2) - z).abs() < 1e-9
+            };
+            let find = |x: f64| before["vertices"].as_array().unwrap().iter().find(|p| near(p, x, 0.01)).unwrap()["id"].clone();
+            let (a, b) = (find(0.0), find(0.01));
+            let of = |e: &&Value| e["vertices"].as_array().unwrap().iter().all(|v| *v == a || *v == b);
+            let edge = before["edges"].as_array().unwrap().iter().find(of).unwrap()["id"].clone();
+            let at = call(&mut app, "ui.locate", json!({"at": {"pane": "top", "node": "Plane1", "edge": edge}}));
+            let at = Pos2::new(at["x"].as_f64().unwrap() as f32, at["y"].as_f64().unwrap() as f32);
+            let beside = at + Vec2::new(2.0, 1.0);
+            assert_eq!(clicks(&mut app, &[at]), 1, "{tool}");
+            assert_eq!(clicks(&mut app, &[at, beside]), 6, "{tool}: on the selected edge, under its handles");
+            assert_eq!(clicks(&mut app, &[at, beside, at]), 6, "{tool}: one click too many changes nothing");
+            // Two quick clicks on two edges are two clicks.
+            let next = at + Vec2::new(0.0, (at.y - call_y(&mut app, &before)).abs());
+            assert_eq!(clicks(&mut app, &[at, next]), 1, "{tool}: elsewhere");
+            assert_eq!(call(&mut app, "mesh.get", json!({"node": "Plane1"})), before, "{tool}: nothing moved");
+        }
+    }
+
+    /// The height of the line of the plane next to the one that is clicked.
+    fn call_y(app: &mut Headless, mesh: &Value) -> f32 {
+        let on = |p: &&Value| p["position"][0].as_f64().unwrap().abs() < 1e-9 && p["position"][2].as_f64().unwrap().abs() < 1e-9;
+        let v = mesh["vertices"].as_array().unwrap().iter().find(on).unwrap()["id"].clone();
+        call(app, "ui.locate", json!({"at": {"pane": "top", "node": "Plane1", "vertex": v}}))["y"].as_f64().unwrap() as f32
     }
 }

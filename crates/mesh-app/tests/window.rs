@@ -164,6 +164,6 @@ fn a_closed_socket_ends_its_edit_without_a_window() {
         (busy, after)
     });
     let mut h = mesh_app::Headless::new([800.0, 600.0], 1.0, mesh_app::Adapter::Auto).unwrap();
-    h.serve(&requests);
+    h.serve(&requests, |_| {});
     assert_eq!(client.join().unwrap(), (true, true));
 }

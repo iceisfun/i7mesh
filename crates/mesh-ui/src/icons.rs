@@ -4,7 +4,6 @@
 //! outline, `f` filled polygon (all followed by x y pairs), `c` circle and `d` dot (x y radius),
 //! `h` closed outline at half strength for context, `a` like `f` in the accent colour.
 
-use crate::theme::ACCENT;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 
 const ICONS: &[(&str, &str)] = &[
@@ -116,7 +115,7 @@ pub(crate) fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) {
             ('p', _) => Shape::closed_line(points(), line),
             ('h', _) => Shape::closed_line(points(), Stroke::new(line.width, color.gamma_multiply(0.65))),
             // Filled shapes may be concave (letters L and the like), which egui's fill does not do.
-            ('f' | 'a', _) => fill(points(), if kind == 'a' && enabled { ACCENT } else { color }),
+            ('f' | 'a', _) => fill(points(), if kind == 'a' && enabled { crate::theme::of(painter.ctx()).accent } else { color }),
             _ => continue,
         });
     }

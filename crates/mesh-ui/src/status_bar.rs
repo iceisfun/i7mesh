@@ -13,7 +13,15 @@ pub(crate) fn show_top(shell: &mut Shell, ui: &mut Ui) {
         ui.horizontal(|ui| {
             for mode in ["object", "vertex", "edge", "face"] {
                 let call = CommandCall::new("select.mode").with("mode", mode);
-                command_button(shell, ui, &format!("status.mode.{mode}"), Face::Icon(&format!("mode.{mode}")), &call, BUTTON);
+                command_button(
+                    shell,
+                    ui,
+                    &format!("status.mode.{mode}"),
+                    Face::Icon(&format!("mode.{mode}")),
+                    &call,
+                    BUTTON,
+                    false,
+                );
             }
             ui.separator();
             for what in ["grid", "edge", "vertex", "step"] {
@@ -25,10 +33,11 @@ pub(crate) fn show_top(shell: &mut Shell, ui: &mut Ui) {
                     Face::Icon(&command),
                     &CommandCall::new(&command),
                     BUTTON,
+                    false,
                 );
             }
             for (id, command) in [("status.pivot", "tool.pivot_mode"), ("status.soft_select", "tool.soft_select")] {
-                command_button(shell, ui, id, Face::Icon(command), &CommandCall::new(command), BUTTON);
+                command_button(shell, ui, id, Face::Icon(command), &CommandCall::new(command), BUTTON, false);
             }
             ui.separator();
             // An option box works on what was picked, even while its preview replaces it.
@@ -47,7 +56,7 @@ pub(crate) fn show_top(shell: &mut Shell, ui: &mut Ui) {
                     for u in mesh_core::LengthUnit::ALL {
                         let call = CommandCall::new("document.set_unit").with("unit", u.symbol());
                         let id = format!("status.unit.{}", u.symbol());
-                        command_button(shell, ui, &id, Face::Text(u.symbol()), &call, egui::vec2(60.0, 20.0));
+                        command_button(shell, ui, &id, Face::Text(u.symbol()), &call, egui::vec2(60.0, 20.0), false);
                     }
                 });
                 r.response.tag("status.unit", unit, "menu").help("Unit of lengths on screen; sizes do not change");
@@ -69,8 +78,8 @@ pub(crate) fn show_bottom(shell: &mut Shell, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let tool = tool_label(shell);
             let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-            icons::paint(ui.painter(), icon, shell.tool.command(), theme::ACCENT);
-            ui.label(RichText::new(&tool).color(theme::ACCENT)).tag_with(
+            icons::paint(ui.painter(), icon, shell.tool.command(), theme::of(ui.ctx()).accent);
+            ui.label(RichText::new(&tool).color(theme::of(ui.ctx()).accent)).tag_with(
                 "status.tool",
                 &tool,
                 "label",
@@ -82,8 +91,8 @@ pub(crate) fn show_bottom(shell: &mut Shell, ui: &mut Ui) {
             let text = RichText::new(&status.message);
             let text = match status.level {
                 StatusLevel::Info => text,
-                StatusLevel::Warning => text.color(theme::ACCENT),
-                StatusLevel::Error => text.color(theme::ERROR),
+                StatusLevel::Warning => text.color(theme::of(ui.ctx()).accent),
+                StatusLevel::Error => text.color(theme::of(ui.ctx()).error),
             };
             let level = format!("{:?}", status.level).to_lowercase();
             // The result was asked for, the help was not: it gets what is left. What does not fit is
@@ -122,19 +131,38 @@ fn hint(shell: &Shell) -> String {
     if shell.hovered_pane.is_none() {
         return String::new();
     }
-    let camera = "Alt + left, middle, right: orbit, pan, zoom";
+    let camera = shell.prefs.camera_hint();
+    let keys = |command: &str| shell.keymap().shortcuts(command, &serde_json::Map::new());
+    // The keys as they are now; what has none is not mentioned.
+    let list = |commands: &[&str], what: &str| {
+        let first: Vec<_> = commands.iter().filter_map(|c| keys(c).into_iter().next()).collect();
+        if first.is_empty() {
+            String::new()
+        } else {
+            format!("; {} {what}", first.join(", ").replace(", Hold ", ", ").replacen("Hold", "hold", 1))
+        }
+    };
+    let steps = list(&["snap.step"], "for steps");
     let sel = shell.engine().selection();
     let pick = match sel.mode {
         SelectMode::Object => "Click an object",
-        SelectMode::Vertex => "Click a vertex, double click for all connected",
-        SelectMode::Edge => "Click an edge, double click for its loop",
-        SelectMode::Face => "Click a face, double click for its shell",
+        SelectMode::Vertex => "Click a vertex, double click for all connected, Shift + double click a second one for their row",
+        SelectMode::Edge => {
+            "Click an edge, double click for its loop, Shift + double click a second one for the part or ring between"
+        }
+        SelectMode::Face => "Click a face, double click for its shell, Shift + double click a second one for their row",
     };
+    // Without the parts about double clicks when those are off.
+    let pick = if shell.prefs.double_click_extends { pick } else { pick.split(',').next().unwrap_or(pick) };
     match shell.tool {
         Tool::Select => format!("{pick}; Shift toggles, Ctrl removes. Hold right: pick mode. {camera}"),
         _ if sel.is_empty() => format!("{pick} to get handles. {camera}"),
-        Tool::Move => format!("Drag an arrow, a square or the center; hold X, C, V or J to snap, D for the pivot. {camera}"),
-        Tool::Rotate => format!("Drag a ring; hold J for steps. {camera}"),
-        Tool::Scale => format!("Drag a handle or the center; hold J for steps. {camera}"),
+        Tool::Move => {
+            let snap = list(&["snap.grid", "snap.edge", "snap.vertex", "snap.step"], "to snap");
+            let pivot = list(&["tool.pivot_mode"], "for the pivot");
+            format!("Drag an arrow, a square or the center{snap}{pivot}. {camera}")
+        }
+        Tool::Rotate => format!("Drag a ring{steps}. {camera}"),
+        Tool::Scale => format!("Drag a handle or the center{steps}. {camera}"),
     }
 }

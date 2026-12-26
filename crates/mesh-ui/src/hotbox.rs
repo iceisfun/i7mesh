@@ -49,8 +49,9 @@ fn rows(shell: &mut Shell, ui: &mut Ui, hotbox: Hotbox) {
     let widest = old.into_iter().fold(0.0, f32::max);
     let mut new = old;
     let mut row = |ui: &mut Ui, i: usize, contents: &mut dyn FnMut(&mut Ui)| {
-        let line = Stroke::new(1.0, egui::Color32::from_gray(86));
-        let frame = Frame::new().fill(theme::BAR).stroke(line).corner_radius(6.0).inner_margin(Margin::symmetric(8, 5));
+        let c = theme::of(ui.ctx());
+        let frame =
+            Frame::new().fill(c.bar).stroke(Stroke::new(1.0, c.line)).corner_radius(6.0).inner_margin(Margin::symmetric(8, 5));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space((widest - old[i]) * 0.5);

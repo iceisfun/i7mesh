@@ -267,6 +267,17 @@ fn plan_corner(
             let why = "The edge beside the bevel runs in line with it or away from it here, so the bevel has no side to end on";
             return refuse(why, vec![v.into()]);
         }
+        // A seam in a flat face, such as between the pieces around a drilled hole, does not bend the bevel:
+        // the seam gives way and not the outline.
+        if let (Some(k), true) = (before.filter(|k| beveled[*k]), slopes.len() == 2)
+            && normals[k].dot(normals[i]) > 1.0 - 1e-12
+        {
+            let (a, b) = (into_from_leaving(k), into_from_arriving(i));
+            if a.dot(b) > 1e-9 - 1.0 {
+                on_edge[i] = Some(add((a + b) / (1.0 + a.dot(b))));
+                continue;
+            }
+        }
         on_edge[i] = Some(add(along[i] * (slopes.iter().map(|s| 1.0 / s).sum::<f64>() / slopes.len() as f64)));
     }
 

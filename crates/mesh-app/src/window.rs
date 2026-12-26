@@ -35,6 +35,10 @@ pub struct WindowApp {
     job: Option<Job>,
     last_input: Instant,
     settings: Settings,
+    /// When to see whether the settings changed.
+    check: Option<Instant>,
+    /// The window may still be larger than the screen.
+    unfitted: bool,
     title: String,
     /// Unsaved changes have been dealt with. The window closes as soon as no request waits for an answer.
     leaving: bool,
@@ -52,6 +56,8 @@ impl WindowApp {
             job: None,
             last_input: Instant::now(),
             settings: Settings::default(),
+            check: None,
+            unfitted: false,
             title: String::new(),
             leaving: false,
         })
@@ -101,6 +107,51 @@ impl WindowApp {
             };
             self.job = Some(Job { id: request.id, reply, work });
             ctx.request_repaint();
+        }
+    }
+
+    /// Makes a first window that is larger than the screen, or as large, fill it instead. Its edges would
+    /// be out of reach: the size does not count the frame, nor bars that belong to the desktop.
+    fn fit(&mut self, ctx: &Context) {
+        let zoom = ctx.zoom_factor();
+        let (screen, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect.map(|r| r.size())));
+        let (Some(screen), Some(inner)) = (screen, inner) else { return };
+        self.unfitted = false;
+        if let Some(size) = fitted((inner * zoom).into(), (screen * zoom).into()) {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::Vec2::from(size) / zoom));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
+    }
+
+    /// Writes the settings soon after a change, so that a crash does not lose them.
+    fn keep_settings(&mut self, ctx: &Context) {
+        const WAIT: Duration = Duration::from_secs(1);
+        if self.check.is_none() && (self.job.is_some() || ctx.input(|i| !i.events.is_empty())) {
+            self.check = Some(Instant::now() + WAIT);
+        }
+        let Some(at) = self.check else { return };
+        let left = at.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.check = None;
+        match self.settings.save(&self.shell) {
+            Ok(None) => {}
+            Ok(Some(notice)) => self.shell.warn(notice),
+            Err(e) => self.shell.warn(format!("The settings were not saved: {e}")),
+        }
+    }
+
+    /// Does what the interface asks of its window.
+    fn obey(&mut self, ctx: &Context) {
+        for r in self.shell.take_requests() {
+            match r {
+                AppRequest::Quit => {
+                    self.leaving = true;
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -171,25 +222,24 @@ impl eframe::App for WindowApp {
             self.shell.dispatch(&CommandCall::new("file.quit")).ok();
         }
         self.settings.observe(ctx);
+        if self.unfitted {
+            self.fit(ctx);
+        }
+        self.keep_settings(ctx);
         // One frame after the last answer, so that it still reaches the client.
         if self.leaving && self.job.is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         self.advance(ctx);
         self.accept(ctx);
+        // Here as well as after drawing: a window that is covered completely is not drawn.
+        self.obey(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.shell.ui(ui, &self.gpu);
         let ctx = ui.ctx();
-        for r in self.shell.take_requests() {
-            match r {
-                AppRequest::Quit => {
-                    self.leaving = true;
-                    ctx.request_repaint();
-                }
-            }
-        }
+        self.obey(ctx);
         let title = self.shell.title();
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -198,10 +248,20 @@ impl eframe::App for WindowApp {
     }
 
     fn on_exit(&mut self) {
-        if let Err(e) = self.settings.save(&self.shell) {
-            eprintln!("i7mesh: settings were not saved: {e}");
+        match self.settings.save(&self.shell) {
+            Ok(None) => {}
+            Ok(Some(notice)) => eprintln!("i7mesh: {notice}"),
+            Err(e) => eprintln!("i7mesh: settings were not saved: {e}"),
         }
+        self.shell.end_recovery();
     }
+}
+
+/// The size for a window that would not fit on a screen with room for a frame and a task bar.
+fn fitted(size: [f32; 2], screen: [f32; 2]) -> Option<[f32; 2]> {
+    let room = [screen[0] * 0.97, screen[1] * 0.9];
+    let fits = size[0] <= room[0] && size[1] <= room[1];
+    (!fits && screen[0] > 0.0).then(|| [size[0].min(room[0]).floor(), size[1].min(room[1]).floor()])
 }
 
 /// Opens the window and runs until it closes. A size on the command line comes before the one in the
@@ -221,11 +281,27 @@ pub fn run_window(args: &Args, shell: Shell, settings: Settings) -> Result<(), S
     };
     window_setup(&mut options.wgpu_options, args.adapter);
     let control = args.control.clone();
+    // A size that was asked for is the person's business, and a maximized window fits.
+    let unfitted = args.size.is_none() && place.is_none_or(|p| !p.maximized);
     let start = move |cc: &eframe::CreationContext<'_>| {
         let ctx = cc.egui_ctx.clone();
         let requests = control.map(|a| crate::serve(&a, move || ctx.request_repaint())).transpose()?;
         let app = WindowApp::new(cc, shell, requests).ok_or("the wgpu renderer is not available")?;
-        Ok(Box::new(WindowApp { settings, ..app }) as Box<dyn eframe::App>)
+        Ok(Box::new(WindowApp { settings, unfitted, ..app }) as Box<dyn eframe::App>)
     };
     eframe::run_native("i7mesh", options, Box::new(start)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_gets_no_larger_than_the_screen() {
+        assert_eq!(fitted([1600.0, 1000.0], [2560.0, 1440.0]), None);
+        assert_eq!(fitted([1600.0, 1000.0], [1024.0, 768.0]), Some([993.0, 691.0]));
+        assert_eq!(fitted([1024.0, 768.0], [1024.0, 768.0]), Some([993.0, 691.0]), "a frame needs room as well");
+        assert_eq!(fitted([800.0, 1000.0], [1920.0, 1080.0]), Some([800.0, 972.0]));
+        assert_eq!(fitted([800.0, 600.0], [0.0, 0.0]), None);
+    }
 }

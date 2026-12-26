@@ -2,12 +2,12 @@
 
 use crate::dialogs::Dialog;
 use crate::menu_bar::Palette;
-use crate::prefs::{self, Prefs};
+use crate::prefs::Prefs;
 use crate::workspace::Layout;
-use crate::{AppRequest, Binding, KeyCombo, Keymap, PaneId, ShelfButton, Shell, Shelves, Tool, menus};
+use crate::{AppRequest, PaneId, ShelfButton, Shell, Shelves, Tool, menus};
 use mesh_core::{DQuat, LengthUnit, Support};
 use mesh_scene::{CommandCall, CommandError, CommandOutcome, CommandSpec, Needs, ParamSpec, Params, Scope};
-use mesh_store::{ExportScope, ObjOptions, StlOptions, StoreError};
+use mesh_store::{ExportScope, ObjOptions, StlOptions, StoreError, UpAxis};
 use mesh_view::{Camera, Feature, Projection, Shading, SmoothPreview, ViewPreset, support};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -19,11 +19,11 @@ pub(crate) struct ShellCommand {
     pub run: fn(&mut Shell, &Params) -> Outcome,
 }
 
-const fn cmd(spec: CommandSpec, run: fn(&mut Shell, &Params) -> Outcome) -> ShellCommand {
+pub(crate) const fn cmd(spec: CommandSpec, run: fn(&mut Shell, &Params) -> Outcome) -> ShellCommand {
     ShellCommand { spec, run }
 }
 
-const fn shell(id: &'static str, label: &'static str, help: &'static str) -> CommandSpec {
+pub(crate) const fn shell(id: &'static str, label: &'static str, help: &'static str) -> CommandSpec {
     CommandSpec::new(Scope::Shell, id, label, help)
 }
 
@@ -42,16 +42,18 @@ const TOGGLE_LABELS: &[&str] =
 const SMOOTH: &[&str] = &["off", "cage_and_smooth", "smooth"];
 const PANES: &[&str] = &["top", "persp", "front", "side"];
 const PANELS: &[&str] = &["outliner", "channels", "shelf", "toolbox"];
-const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
+pub(crate) const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 
 const PANE: ParamSpec =
     ParamSpec::choice("pane", "Pane", PANES, "persp").help("The active pane when left out").optional().per_call();
-const PATH: ParamSpec = ParamSpec::text("path", "File").help("Asks when left out").per_call();
-const DISCARD: ParamSpec = ParamSpec::bool("discard", "Discard unsaved changes", false).per_call();
-const OVERWRITE: ParamSpec = ParamSpec::bool("overwrite", "Replace an existing file", false).per_call();
+pub(crate) const PATH: ParamSpec = ParamSpec::text("path", "File").help("Asks when left out").per_call();
+pub(crate) const DISCARD: ParamSpec = ParamSpec::bool("discard", "Discard unsaved changes", false).per_call();
+pub(crate) const OVERWRITE: ParamSpec = ParamSpec::bool("overwrite", "Replace an existing file", false).per_call();
 const OVERWRITE_CHANGED: ParamSpec =
     ParamSpec::bool("overwrite", "Replace the file even if another program has changed it", false).per_call();
 const EXPORT_UNIT: ParamSpec = ParamSpec::choice("unit", "Unit", UNITS, "mm").help("What one unit in the file means");
+const EXPORT_UP: ParamSpec = ParamSpec::choice("up", "Up axis", &["y", "z"], "y")
+    .help("Y as in the scene; slicers and CAD programs usually expect Z. The part is turned to match");
 const SELECTED_ONLY: ParamSpec = ParamSpec::bool("selected_only", "Selected objects only", false);
 
 const SHELF: ParamSpec =
@@ -68,7 +70,8 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
         if !guard(s, p, "file.new", Map::new()) {
             return Ok(ask());
         }
-        s.engine_mut().load_document(Default::default(), false);
+        let doc = s.new_document();
+        s.engine_mut().load_document(doc, false);
         s.file = None;
         s.on_disk = None;
         Ok(CommandOutcome::message("New scene"))
@@ -121,21 +124,21 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
     ),
     cmd(
         shell("file.export_obj", "OBJ", "Write polygons as Wavefront OBJ")
-            .params(&[PATH, OVERWRITE, EXPORT_UNIT, SELECTED_ONLY])
+            .params(&[PATH, OVERWRITE, EXPORT_UNIT, EXPORT_UP, SELECTED_ONLY])
             .support(|| mesh_store::support(mesh_store::Feature::ExportObj)),
         |s, p| {
-            export(s, p, "file.export_obj", |doc, scope, path, unit, _| {
-                mesh_store::export_obj(doc, scope, path, &ObjOptions { unit })
+            export(s, p, "file.export_obj", |doc, scope, path, unit, p| {
+                mesh_store::export_obj(doc, scope, path, &ObjOptions { unit, up: up_axis(p) })
             })
         },
     ),
     cmd(
         shell("file.export_stl", "STL", "Write triangles as STL for printing")
-            .params(&[PATH, OVERWRITE, EXPORT_UNIT, SELECTED_ONLY, ParamSpec::bool("ascii", "Text format", false)])
+            .params(&[PATH, OVERWRITE, EXPORT_UNIT, EXPORT_UP, SELECTED_ONLY, ParamSpec::bool("ascii", "Text format", false)])
             .support(|| mesh_store::support(mesh_store::Feature::ExportStl)),
         |s, p| {
             export(s, p, "file.export_stl", |doc, scope, path, unit, p| {
-                mesh_store::export_stl(doc, scope, path, &StlOptions { unit, ascii: p.flag("ascii") })
+                mesh_store::export_stl(doc, scope, path, &StlOptions { unit, up: up_axis(p), ascii: p.flag("ascii") })
             })
         },
     ),
@@ -327,8 +330,7 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
     cmd(shell("layout.two_stacked", "Two Panes, Stacked", "Perspective above front"), |s, _| layout(s, Layout::TwoStacked)),
     cmd(shell("layout.four", "Four Panes", "Top, perspective, front and side"), |s, _| layout(s, Layout::Four)),
     cmd(
-        shell("layout.toggle_maximize", "Maximize / Restore Pane", "Fill the window with one pane, or go back (tap Space)")
-            .params(&[PANE]),
+        shell("layout.toggle_maximize", "Maximize / Restore Pane", "Fill the window with one pane, or go back").params(&[PANE]),
         |s, p| {
             let id = pane(s, p);
             s.workspace.toggle_maximize(id);
@@ -382,20 +384,15 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
         Support::Planned("Isolating in one pane is not implemented yet; hide the rest instead")
     }),
     cmd(
-        shell("tool.pivot_mode", "Edit Pivot", "Drag the pivot instead of the object; or hold D")
-            .support(|| Tool::Move.support()),
+        shell("tool.pivot_mode", "Edit Pivot", "Drag the pivot instead of the object").support(|| Tool::Move.support()),
         |s, _| latch(s, "pivot", "Edit pivot"),
     ),
-    cmd(shell("snap.grid", "Snap to Grid", "Moves land on the grid; or hold X").support(SNAPPING), |s, _| {
-        latch(s, "grid", "Snap to grid")
-    }),
-    cmd(shell("snap.edge", "Snap to Edges", "Moves land on edges; or hold C").support(SNAPPING), |s, _| {
-        latch(s, "edge", "Snap to edges")
-    }),
-    cmd(shell("snap.vertex", "Snap to Vertices", "Moves land on vertices and pivots; or hold V").support(SNAPPING), |s, _| {
+    cmd(shell("snap.grid", "Snap to Grid", "Moves land on the grid").support(SNAPPING), |s, _| latch(s, "grid", "Snap to grid")),
+    cmd(shell("snap.edge", "Snap to Edges", "Moves land on edges").support(SNAPPING), |s, _| latch(s, "edge", "Snap to edges")),
+    cmd(shell("snap.vertex", "Snap to Vertices", "Moves land on vertices and pivots").support(SNAPPING), |s, _| {
         latch(s, "vertex", "Snap to vertices")
     }),
-    cmd(shell("snap.step", "Snap in Steps", "Move, rotate and scale by fixed amounts; or hold J").support(SNAPPING), |s, _| {
+    cmd(shell("snap.step", "Snap in Steps", "Move, rotate and scale by fixed amounts").support(SNAPPING), |s, _| {
         latch(s, "step", "Snap in steps")
     }),
     cmd(
@@ -406,9 +403,7 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
         .per_call()]),
         |s, p| {
             let spec = *s.registry().get(p.text("command")).ok_or_else(|| CommandError::Unknown(p.text("command").to_owned()))?;
-            if let Some(why) = (spec.support)().reason() {
-                return Err(CommandError::Unavailable(why.to_owned()));
-            }
+            // Also when it cannot run now: the window says why.
             s.open_options(spec.id);
             Ok(CommandOutcome::message(format!("{} options", spec.label)))
         },
@@ -431,23 +426,11 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
             Ok(CommandOutcome::message(format!("{} {} palette", if open { "Close" } else { "Open" }, menu.label)))
         },
     ),
-    cmd(shell("window.shortcuts", "Keyboard Shortcuts", "Look up and change keys"), |s, _| {
-        s.open_shortcuts();
-        Ok(CommandOutcome::message("Keyboard shortcuts"))
-    }),
     cmd(shell("window.about", "About i7mesh", "Version and credits"), |s, _| {
         s.dialog = Some(Dialog::About);
         Ok(CommandOutcome::message("About i7mesh"))
     }),
-    cmd(shell("window.preferences", "Preferences", "Snapping steps, handles, delays and camera buttons"), |s, _| {
-        s.open_options(prefs::COMMAND);
-        Ok(CommandOutcome::message("Preferences"))
-    }),
-    cmd(shell(prefs::COMMAND, "Preferences", "Applies at once and is kept for the next start").params(prefs::PARAMS), |s, p| {
-        s.set_prefs(Prefs::from(p));
-        Ok(CommandOutcome::message("Set preferences"))
-    }),
-    cmd(shell("window.hotbox", "Hotbox", "All menus in one place; or hold Space"), |s, _| {
+    cmd(shell("window.hotbox", "Hotbox", "All menus in one place"), |s, _| {
         s.open_hotbox(None, true);
         Ok(CommandOutcome::message("Hotbox"))
     }),
@@ -493,13 +476,7 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
             let spec = *s.registry().get(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
             let params = object(p, "params")?;
             // Checked now rather than at the first click.
-            for (name, v) in &params {
-                let known = spec.params.iter().find(|x| x.name == name).ok_or_else(|| CommandError::BadParameter {
-                    name: name.clone(),
-                    problem: format!("is not a parameter of {id}"),
-                })?;
-                known.canonical(v, s.engine().document().display_unit)?;
-            }
+            s.check_values(&spec, &params)?;
             let fixed = params.values().filter_map(Value::as_str).map(menus::title_case).next();
             let text = p.opt_text("text").map(str::to_owned).or(fixed).unwrap_or_else(|| spec.label.to_owned());
             let message = format!("Add {text} to the shelf");
@@ -547,38 +524,8 @@ pub(crate) const SHELL_COMMANDS: &[ShellCommand] = &[
         s.shelves = Shelves::default();
         Ok(CommandOutcome::message("Reset shelves"))
     }),
-    cmd(
-        shell("keys.bind", "Bind Key", "Give a command a key").params(&[
-            KEYS,
-            ParamSpec::text("command", "Command").required().per_call(),
-            ParamSpec::json("params", "Parameters").per_call(),
-            ParamSpec::text("instead_of", "Instead of").help("A key of the command that is given up").per_call(),
-            ParamSpec::bool("replace", "Take the key from another command", false).per_call(),
-        ]),
-        |s, p| {
-            let id = p.text("command").to_owned();
-            let spec = *s.registry().get(&id).ok_or_else(|| CommandError::Unknown(id.clone()))?;
-            let keys = combo("keys", p.text("keys"))?;
-            let old = p.opt_text("instead_of").map(|t| combo("instead_of", t)).transpose()?;
-            let new = Binding { keys, command: id, params: object(p, "params")? };
-            s.keymap_mut().bind(new, old, p.flag("replace")).map_err(CommandError::Failed)?;
-            Ok(CommandOutcome::message(format!("{keys} runs {}", spec.label)))
-        },
-    ),
-    cmd(shell("keys.unbind", "Unbind Key", "Take a key away from its command").params(&[KEYS]), |s, p| {
-        let keys = combo("keys", p.text("keys"))?;
-        match s.keymap_mut().unbind(&keys) {
-            Some(_) => Ok(CommandOutcome::message(format!("{keys} is free"))),
-            None => Ok(CommandOutcome::unchanged(format!("{keys} was not used"))),
-        }
-    }),
-    cmd(shell("keys.reset", "Reset Keys", "Bring back the keys of the Classic Modeling profile"), |s, _| {
-        *s.keymap_mut() = Keymap::default();
-        Ok(CommandOutcome::message("Reset keys"))
-    }),
 ];
 
-const KEYS: ParamSpec = ParamSpec::text("keys", "Keys").help("Like Ctrl+Shift+D").required().per_call();
 const SHELF_NAME: ParamSpec = ParamSpec::text("name", "Name").required().per_call();
 
 fn shelf(p: &Params) -> Option<usize> {
@@ -593,13 +540,8 @@ fn shelf_name(p: &Params) -> Result<String, CommandError> {
     Ok(name)
 }
 
-fn combo(name: &str, text: &str) -> Result<KeyCombo, CommandError> {
-    let bad = || CommandError::BadParameter { name: name.into(), problem: format!("'{text}' is not a key combination") };
-    KeyCombo::parse(text).ok_or_else(bad)
-}
-
 /// A JSON object parameter; empty when left out.
-fn object(p: &Params, name: &str) -> Result<Map<String, Value>, CommandError> {
+pub(crate) fn object(p: &Params, name: &str) -> Result<Map<String, Value>, CommandError> {
     match p.get(name) {
         None => Ok(Map::new()),
         Some(Value::Object(m)) => Ok(m.clone()),
@@ -702,7 +644,7 @@ fn panel_flag<'a>(s: &'a mut Shell, name: &str) -> Option<&'a mut bool> {
 
 // Files.
 
-fn io(e: StoreError) -> CommandError {
+pub(crate) fn io(e: StoreError) -> CommandError {
     match e {
         StoreError::NotImplemented(_) => CommandError::Unavailable(e.to_string()),
         e => CommandError::Io(e.to_string()),
@@ -710,7 +652,7 @@ fn io(e: StoreError) -> CommandError {
 }
 
 /// The message with the first warning, for the status line. All of them are in the data.
-fn noting(message: String, warnings: &[String]) -> String {
+pub(crate) fn noting(message: String, warnings: &[String]) -> String {
     match warnings {
         [] => message,
         [only] => format!("{message}. Note: {only}"),
@@ -719,7 +661,7 @@ fn noting(message: String, warnings: &[String]) -> String {
 }
 
 /// True when the document may be replaced. Otherwise a dialog is open that repeats the command.
-fn guard(s: &mut Shell, p: &Params, command: &str, params: Map<String, Value>) -> bool {
+pub(crate) fn guard(s: &mut Shell, p: &Params, command: &str, params: Map<String, Value>) -> bool {
     let go = p.flag("discard") || !s.engine().is_dirty();
     if !go {
         s.dialog = Some(Dialog::Unsaved { then: CommandCall { params, ..CommandCall::new(command) } });
@@ -727,14 +669,14 @@ fn guard(s: &mut Shell, p: &Params, command: &str, params: Map<String, Value>) -
     go
 }
 
-fn ask() -> CommandOutcome {
+pub(crate) fn ask() -> CommandOutcome {
     CommandOutcome { data: json!({"dialog": "unsaved"}), ..CommandOutcome::unchanged("There are unsaved changes") }
 }
 
 /// What tells one state of a file from another without reading it.
 pub(crate) type Stamp = (std::time::SystemTime, u64);
 
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
@@ -751,24 +693,27 @@ fn ask_changed(s: &mut Shell, path: &Path) -> CommandOutcome {
     CommandOutcome { data: json!({"dialog": "changed"}), ..CommandOutcome::unchanged("The file was changed by another program") }
 }
 
-fn file_dialog(s: &mut Shell, command: &str, params: Map<String, Value>) -> CommandOutcome {
+pub(crate) fn file_dialog(s: &mut Shell, command: &str, params: Map<String, Value>) -> CommandOutcome {
     s.dialog = Some(Dialog::file(command, params, s.file.as_deref()));
     CommandOutcome { data: json!({"dialog": "file"}), ..CommandOutcome::unchanged("Choose a file") }
 }
 
-fn allow_write(path: &Path, overwrite: bool) -> Result<(), CommandError> {
+pub(crate) fn allow_write(path: &Path, overwrite: bool) -> Result<(), CommandError> {
     if path.is_dir() {
         return Err(CommandError::Io(format!("{} is a folder", path.display())));
     }
     if path.exists() && !overwrite { Err(CommandError::Io(format!("{} already exists", path.display()))) } else { Ok(()) }
 }
 
-fn opened(s: &mut Shell, path: &Path) {
+/// As many as the preferences can ask for.
+const RECENT_KEPT: usize = 50;
+
+pub(crate) fn opened(s: &mut Shell, path: &Path) {
     s.file = Some(path.to_owned());
     s.on_disk = stamp(path);
     s.recent.retain(|r| r != path);
     s.recent.insert(0, path.to_owned());
-    s.recent.truncate(12);
+    s.recent.truncate(RECENT_KEPT);
 }
 
 fn save(s: &mut Shell, path: &Path) -> Outcome {
@@ -778,6 +723,10 @@ fn save(s: &mut Shell, path: &Path) -> Outcome {
     opened(s, path);
     let data = json!({"root": r.root, "warnings": r.warnings});
     Ok(CommandOutcome { data, ..CommandOutcome::message(noting(format!("Saved {}", path.display()), &r.warnings)) })
+}
+
+fn up_axis(p: &Params) -> UpAxis {
+    UpAxis::from_word(p.text("up")).unwrap_or_default()
 }
 
 type Exporter =

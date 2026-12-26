@@ -51,7 +51,8 @@ fn command_table() -> String {
 }
 
 fn open(shell: &mut Shell, args: &Args) -> Result<(), String> {
-    let Some(path) = &args.file else { return Ok(()) };
+    let last = shell.file_to_reopen();
+    let Some(path) = args.file.as_ref().or(last.as_ref()) else { return Ok(()) };
     let call = CommandCall::new("file.open").with("path", path.to_string_lossy().into_owned());
     let name = path.display().to_string();
     // Some errors name the file themselves.
@@ -59,32 +60,47 @@ fn open(shell: &mut Shell, args: &Args) -> Result<(), String> {
     shell.dispatch(&call).map(drop).map_err(|e| named(e.to_string()))
 }
 
-/// The person's settings come before the file, which then enters the list of recent files.
+/// The person's settings come before the file, which then enters the list of recent files. Returns what
+/// was wrong with the settings.
+fn prepare(shell: &mut Shell, args: &Args) -> (Settings, Option<String>) {
+    let Some(profile) = &args.profile else { return (Settings::default(), None) };
+    let (settings, notice) = Settings::load(profile, shell);
+    if let Some(n) = &notice {
+        eprintln!("i7mesh: {n}");
+        shell.warn(n);
+    }
+    if let Err(e) = shell.enable_recovery(&Settings::recovery_dir(profile)) {
+        eprintln!("i7mesh: no recovery copies are kept: {e}");
+    }
+    (settings, notice)
+}
+
 fn run(args: &Args) -> Result<(), String> {
     if !args.headless {
         let mut shell = Shell::default();
-        // A broken settings file is not overwritten on exit either.
-        let settings = args.profile.as_ref().map_or(Ok(Settings::default()), |p| Settings::load(p, &mut shell));
-        let settings = settings.unwrap_or_else(|e| {
-            eprintln!("i7mesh: settings are ignored: {e}");
-            Settings::default()
-        });
+        let (settings, notice) = prepare(&mut shell, args);
         // The window opens anyway and shows the reason in its status line.
         if let Err(e) = open(&mut shell, args) {
             eprintln!("i7mesh: {e}");
         }
+        if let Some(n) = notice {
+            shell.notice(n);
+        }
+        shell.offer_recovery();
         run_window(args, shell, settings)?;
         tidy(args);
         return Ok(());
     }
     let mut app = Headless::new(args.size.unwrap_or(Args::DEFAULT_SIZE), args.scale, args.adapter).map_err(|e| e.to_string())?;
-    let settings = args.profile.as_ref().map_or(Ok(Settings::default()), |p| Settings::load(p, app.shell_mut()))?;
+    let (mut settings, _) = prepare(app.shell_mut(), args);
     open(app.shell_mut(), args)?;
     let control = args.control.as_ref().ok_or("--headless needs --control")?;
     let requests = serve(control, || {}).map_err(|e| format!("control: {e}"))?;
-    app.serve(&requests);
+    let mut saved = Ok(());
+    let mut save = |shell: &Shell| settings.save(shell).map(|n| n.into_iter().for_each(|n| eprintln!("i7mesh: {n}")));
+    app.serve(&requests, |shell| saved = save(shell));
     tidy(args);
-    settings.save(app.shell()).map_err(|e| format!("settings were not saved: {e}"))
+    saved.and(save(app.shell())).map_err(|e| format!("settings were not saved: {e}"))
 }
 
 /// Removes the socket this program served on. One left behind by a crash is replaced at the next start.

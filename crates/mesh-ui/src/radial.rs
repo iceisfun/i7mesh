@@ -5,7 +5,7 @@
 
 use crate::menus::{CONTEXT_COMPONENT, CONTEXT_OBJECT, Entry, Item};
 use crate::{PaneId, Shell, theme};
-use egui::{Color32, Context, FontId, Id, LayerId, Order, Popup, PopupCloseBehavior, Pos2, Rect, Stroke, Vec2};
+use egui::{Context, FontId, Id, LayerId, Order, Popup, PopupCloseBehavior, Pos2, Rect, Stroke, Vec2};
 use mesh_core::NodeId;
 use mesh_scene::SelectMode;
 use mesh_view::View;
@@ -249,15 +249,16 @@ pub(crate) fn draw(shell: &Shell, ctx: &Context, mark: Mark, start: Pos2, now: P
     let room = ctx.content_rect().shrink2(RADIUS + egui::vec2(60.0, 20.0));
     let centre = if room.is_positive() { start.clamp(room.min, room.max) } else { start };
     let hot = Dir::of(now - start);
-    let grey = Color32::from_gray(170);
-    painter.circle(centre, 5.0, theme::BAR, Stroke::new(1.5, grey));
+    let c = theme::of(ctx);
+    let grey = c.text_weak;
+    painter.circle(centre, 5.0, c.bar, Stroke::new(1.5, grey));
     // On a ground of its own: the text is lost on a shaded face.
     let title = painter.layout_no_wrap(mark.menu.label.to_owned(), FontId::proportional(11.0), grey);
     let ground = Rect::from_center_size(centre + egui::vec2(0.0, 19.0), title.size() + egui::vec2(8.0, 2.0));
-    painter.rect_filled(ground, 3.0, theme::BAR);
+    painter.rect_filled(ground, 3.0, c.bar);
     painter.galley(ground.center() - title.size() * 0.5, title, grey);
     if hot.is_some() {
-        painter.line_segment([centre, centre + (now - start)], Stroke::new(2.0, theme::ACCENT));
+        painter.line_segment([centre, centre + (now - start)], Stroke::new(2.0, c.accent));
     }
     for (dir, entry) in mark.menu.slots {
         let Some(item) = entry.item(shell, &Map::new()) else { continue };
@@ -278,16 +279,17 @@ pub(crate) fn draw(shell: &Shell, ctx: &Context, mark: Mark, start: Pos2, now: P
 }
 
 fn label(painter: &egui::Painter, at: Pos2, item: &Item, hot: bool) -> Rect {
+    let c = theme::of(painter.ctx());
     let enabled = item.reason.is_none();
     let color = match (enabled, hot) {
-        (false, _) => Color32::from_gray(120),
-        (true, true) => Color32::WHITE,
-        (true, false) => Color32::from_gray(225),
+        (false, _) => c.text_weak.gamma_multiply(0.7),
+        (true, true) => c.text_strong,
+        (true, false) => c.text,
     };
     let text = painter.layout_no_wrap(item.label.clone(), FontId::proportional(13.0), color);
     let rect = Rect::from_center_size(at, text.size() + egui::vec2(20.0, 10.0));
-    let fill = if hot && enabled { theme::ACCENT_FILL } else { theme::BAR };
-    let line = if item.checked == Some(true) || hot && enabled { theme::ACCENT } else { Color32::from_gray(90) };
+    let fill = if hot && enabled { c.accent_fill } else { c.bar };
+    let line = if item.checked == Some(true) || hot && enabled { c.accent } else { c.line };
     painter.rect(rect, 4.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     painter.galley(rect.center() - text.size() * 0.5, text, color);
     rect

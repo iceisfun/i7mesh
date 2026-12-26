@@ -42,16 +42,14 @@ fn creation_inputs_stay_editable_until_the_mesh_is_edited() {
 }
 
 #[test]
-fn a_rim_is_picked_as_a_loop_and_beveled() {
+fn a_rim_is_picked_around_its_cap_and_beveled() {
     let mut app = App::new();
     app.clicks(&["menu.create", "item.create.cylinder"]);
-    app.key("F10", &[]);
-    let mesh = app.mesh("Cylinder1");
-    let top: Vec<_> = mesh.vertices.iter().filter(|v| v.position[1] > 0.0099).collect();
-    let rim = mesh.edges.iter().find(|e| e.vertices.iter().all(|v| top.iter().any(|t| t.id == *v))).unwrap().id;
-    app.pointer(json!({"action": "click", "at": {"pane": "top", "node": "Cylinder1", "edge": rim}}));
-    assert_eq!(app.selection().components.iter().map(|c| c.id).collect::<Vec<_>>(), [rim]);
-    app.run("select.edge_loop", json!({}));
+    // One polygon closes the end, so its rim is no edge loop. It is what surrounds that face.
+    app.key("F11", &[]);
+    let cap = app.face_towards("Cylinder1", [0.0, 1.0, 0.0]).id;
+    app.pointer(json!({"action": "click", "at": {"pane": "top", "node": "Cylinder1", "face": cap}}));
+    app.clicks(&["menu.select", "item.select.perimeter"]);
     assert_eq!((app.selection().mode.as_str(), app.selection().components.len()), ("edge", 20));
     app.run("edit_mesh.bevel", json!({"width": "2 mm", "segments": 3}));
     assert_eq!(faces(&mut app, "Cylinder1"), 22 + 60);

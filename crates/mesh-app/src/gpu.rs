@@ -1,6 +1,6 @@
-use egui_wgpu::wgpu::{Adapter as WgpuAdapter, Backends, DeviceType};
+use egui_wgpu::wgpu::{Adapter as WgpuAdapter, Backends, DeviceType, Instance};
 use egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +44,10 @@ pub fn headless_state(prefer: Adapter) -> Result<RenderState, GpuError> {
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     configure(&mut setup, if prefer == Adapter::Auto { Adapter::Software } else { prefer });
     let setup = WgpuSetup::CreateNew(setup);
+    // One instance stays for as long as the program runs. When the last one goes, the Vulkan loader unloads
+    // the drivers, and one that is being made on another thread at that moment crashes. Tests do that.
+    static KEPT: OnceLock<Instance> = OnceLock::new();
+    KEPT.get_or_init(|| pollster::block_on(setup.new_instance()));
     let instance = pollster::block_on(setup.new_instance());
     let config = WgpuConfiguration { wgpu_setup: setup, ..WgpuConfiguration::default() };
     pollster::block_on(RenderState::create(&config, &instance, None, RendererOptions::PREDICTABLE))

@@ -115,3 +115,132 @@ fn booleans_cut_the_first() {
     s.run("mesh.boolean_union", json!({}));
     assert_eq!((s.tree(), s.selected()), (vec!["A".to_owned(), "..Child".into()], vec!["A".to_owned()]));
 }
+
+fn volume(s: &Scene, name: &str) -> f64 {
+    let stats = s.doc().mesh_of(s.id(name)).unwrap().stats();
+    assert!(stats.closed, "{name} is not closed");
+    stats.signed_volume
+}
+
+#[test]
+fn the_first_selected_is_the_target_of_a_boolean() {
+    let mut s = Scene::new();
+    s.create("Plate", json!({"width": 4, "height": 1, "depth": 4}));
+    s.create("Pin", json!({"width": 1, "height": 3, "depth": 1, "position": [1, 0, 1]}));
+    s.create("Pin2", json!({"width": 1, "height": 3, "depth": 1, "position": [-1, 0, -1]}));
+    let names = |s: &Scene| s.tree();
+
+    s.select(&["Plate", "Pin", "Pin2"]);
+    let out = s.run("mesh.boolean_difference", json!({"keep": true}));
+    assert_eq!(out.message, "Difference: Plate minus Pin, Pin2");
+    assert!((volume(&s, "Plate") - 14.0).abs() < 1e-9);
+    assert_eq!((names(&s).len(), s.selected()), (3, vec!["Plate".to_owned()]));
+    s.run("edit.undo", json!({}));
+
+    // The other way round something else is left.
+    s.select(&["Pin", "Plate"]);
+    s.run("mesh.boolean_difference", json!({}));
+    assert!((volume(&s, "Pin") - 2.0).abs() < 1e-9);
+    assert_eq!(names(&s), ["Pin", "Pin2"]);
+    s.run("edit.undo", json!({}));
+
+    s.select(&["Plate", "Pin"]);
+    s.run("mesh.boolean_intersection", json!({"keep": true}));
+    assert!((volume(&s, "Plate") - 1.0).abs() < 1e-9);
+    s.run("edit.undo", json!({}));
+    s.select(&["Plate", "Pin", "Pin2"]);
+    s.run("mesh.boolean_union", json!({}));
+    assert!((volume(&s, "Plate") - 20.0).abs() < 1e-9);
+    assert_eq!(names(&s), ["Plate"]);
+}
+
+#[test]
+fn saved_sets_and_copies_live_through_a_boolean() {
+    let mut s = Scene::new();
+    s.create("Plate", json!({"width": 4, "height": 1, "depth": 4}));
+    s.create("Pin", json!({"width": 1, "height": 1, "depth": 1, "position": [0, 1, 0]}));
+    s.create("Pin2", json!({"width": 1, "height": 1, "depth": 1, "position": [1.5, 1, 1.5]}));
+    // The top of each: whatever ids they get, the set still means them.
+    for (name, set) in [("Pin", "one"), ("Pin2", "two")] {
+        let mesh = s.doc().mesh_of(s.id(name)).unwrap().clone();
+        let top = mesh.faces().iter().find(|f| mesh.face_normal(f).y > 0.9).unwrap().id;
+        s.pick(name, "faces", &[top.0]);
+        s.run("select.save_set", json!({"name": set}));
+    }
+    s.on(&["Plate"], "edit.duplicate", json!({"linked": true}));
+    let copy = s.points("Plate1");
+    s.select(&["Plate", "Pin", "Pin2"]);
+    let out = s.run("mesh.boolean_union", json!({}));
+    assert!(out.notes.iter().any(|n| n.message == "'Plate' no longer shares its shape"), "{:?}", out.notes);
+    same_points(&s.points("Plate1"), &copy);
+    for (set, at) in [("one", [0.0, 1.5, 0.0]), ("two", [1.5, 1.5, 1.5])] {
+        s.run("select.load_set", json!({"name": set}));
+        assert_eq!(s.components().len(), 1, "{set}");
+        near(s.0.selection().world_pivot(s.doc()).unwrap(), at);
+    }
+}
+
+/// A cutter that is kept is only read.
+#[test]
+fn a_kept_cutter_keeps_its_sets_and_may_be_locked() {
+    let mut s = Scene::new();
+    s.create("Plate", json!({"width": 4, "height": 1, "depth": 4}));
+    s.create("Pin", json!({"width": 1, "height": 3, "depth": 1}));
+    s.pick("Plate", "faces", &[1, 2, 3, 4, 5, 6]);
+    s.run("select.save_set", json!({"name": "plate"}));
+    s.pick("Pin", "faces", &[1, 2, 3, 4, 5, 6]);
+    s.run("select.save_set", json!({"name": "pin"}));
+    let before = s.components();
+    s.on(&["Pin"], "edit.set_locked", json!({"locked": true}));
+    s.select(&["Plate", "Pin"]);
+    let points = s.points("Pin");
+    assert_eq!(s.refused("mesh.boolean_difference", json!({"keep": false})), "'Pin' is locked");
+    s.run("mesh.boolean_difference", json!({"keep": true}));
+    assert!((volume(&s, "Plate") - 15.0).abs() < 1e-9);
+    same_points(&s.points("Pin"), &points);
+    s.run("select.load_set", json!({"name": "pin"}));
+    assert_eq!(s.components(), before);
+    assert!(s.0.selection().components().iter().all(|(n, _)| *n == s.id("Pin")));
+    // The set of the target has followed the cut: its two pierced faces are in pieces.
+    s.run("select.load_set", json!({"name": "plate"}));
+    assert_eq!(s.components().len(), 4 + 2 * 2);
+    // The target itself is changed.
+    s.select(&["Pin", "Plate"]);
+    assert_eq!(s.refused("mesh.boolean_difference", json!({"keep": true})), "'Pin' is locked");
+}
+
+#[test]
+fn notes_of_a_boolean_name_both_meshes() {
+    let mut s = Scene::new();
+    s.create("Plate", json!({"width": 4, "height": 4, "depth": 4}));
+    s.create("In", json!({"position": [0.5, 0, 0]}));
+    s.create("Edge", json!({"position": [2.5, 2.5, 0]}));
+    for (other, note) in [
+        ("In", "Nothing was added: 'In' lies inside 'Plate'"),
+        ("Edge", "'Plate' and 'Edge' share no volume; the result has separate parts"),
+    ] {
+        s.select(&["Plate", other]);
+        let out = s.run("mesh.boolean_union", json!({"keep": true}));
+        assert_eq!(out.notes.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(), [note]);
+        s.run("edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn a_refused_boolean_names_the_mesh() {
+    let mut s = Scene::new();
+    s.create("Box", json!({}));
+    s.create("Open", json!({"position": [0.5, 0.5, 0.5]}));
+    s.create("Far", json!({"position": [9, 0, 0]}));
+    s.pick("Open", "faces", &[1]);
+    s.run("edit.delete", json!({}));
+    s.select(&["Box", "Far", "Open"]);
+    let why = s.refused("mesh.boolean_union", json!({}));
+    assert!(why.starts_with("'Open' is not closed: 4 edges"), "{why}");
+    s.select(&["Box", "Far"]);
+    assert_eq!(s.refused("mesh.boolean_intersection", json!({})), "Nothing would be left: 'Box' and 'Far' share no volume");
+    let out = s.run("mesh.boolean_difference", json!({"keep": true}));
+    assert_eq!(out.notes[0].message, "Nothing was cut away: 'Box' and 'Far' do not overlap");
+    s.select(&["Box"]);
+    assert_eq!(s.refused("mesh.boolean_union", json!({})), "Select at least 2 meshes");
+}

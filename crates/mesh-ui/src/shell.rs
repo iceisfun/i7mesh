@@ -1,12 +1,16 @@
 use crate::commands::SHELL_COMMANDS;
 use crate::dialogs::Dialog;
 use crate::hotbox::Hotbox;
+use crate::input::Down;
 use crate::menu_bar::{Palette, ShelfDrag};
 use crate::option_box::OptionBox;
 use crate::outliner::Outliner;
+use crate::preferences::Preferences;
 use crate::prefs::{Prefs, Snaps};
 use crate::radial::ContextList;
+use crate::recovery::Recovery;
 use crate::scrub::Scrub;
+use crate::settings_commands::SETTINGS_COMMANDS;
 use crate::shortcuts::Shortcuts;
 use crate::viewport::{Gesture, HoverKey, PaneRenderer};
 use crate::widgets::FieldEdit;
@@ -76,9 +80,13 @@ struct SavedWorkspace {
     palettes: Vec<(String, Option<[f32; 2]>)>,
 }
 
+fn shell_commands() -> impl Iterator<Item = &'static crate::commands::ShellCommand> {
+    SHELL_COMMANDS.iter().chain(SETTINGS_COMMANDS)
+}
+
 /// The whole interface and the document behind it.
 pub struct Shell {
-    engine: Engine,
+    pub(crate) engine: Engine,
     registry: Registry,
     keymap: Keymap,
     pub(crate) workspace: Workspace,
@@ -98,14 +106,19 @@ pub struct Shell {
     pub(crate) hotbox: Option<Hotbox>,
     pub(crate) context: Option<ContextList>,
     pub(crate) shortcuts: Option<Shortcuts>,
+    pub(crate) preferences: Option<Preferences>,
     pub(crate) scrub: Option<Scrub>,
     pub(crate) shelf_drag: Option<ShelfDrag>,
     pub(crate) shelf_rect: Option<egui::Rect>,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) hover: Option<SelectionItem>,
     pub(crate) hover_key: Option<HoverKey>,
-    /// The component picked by the last click in a pane, for the double click it may become.
-    pub(crate) last_click: Option<SelectionItem>,
+    /// The last click in a pane that found a component.
+    pub(crate) last_click: Option<crate::extend::Click>,
+    /// Where a double click with Shift or Ctrl starts from.
+    pub(crate) anchor: Option<crate::extend::Anchor>,
+    /// What the last double click was on. A third click right after it does nothing.
+    pub(crate) doubled: Option<SelectionItem>,
     /// A menu or list was open when this frame began.
     pub(crate) menu_was_open: bool,
     pub(crate) gesture: Option<Gesture>,
@@ -113,8 +126,13 @@ pub struct Shell {
     pub(crate) hovered_pane: Option<PaneId>,
     /// A text field had the keyboard at the end of the last frame.
     pub(crate) typing: bool,
-    /// Since when Space is held, while nothing else has happened.
-    pub(crate) space: Option<f64>,
+    /// Keys that are down and mean something when tapped or held.
+    pub(crate) down: Vec<Down>,
+    /// What the last click on a button edited: a double click takes it back.
+    pub(crate) button_edit: Option<crate::buttons::ButtonEdit>,
+    /// Which mesh a command would change, for the panes.
+    pub(crate) order: crate::order::Order,
+    pub(crate) recovery: Recovery,
     /// The commands used last, newest first.
     pub(crate) used: VecDeque<CommandCall>,
     /// Commands dispatched so far.
@@ -126,20 +144,24 @@ pub struct Shell {
     pub(crate) file: Option<PathBuf>,
     /// The state of the file when it was last read or written here.
     pub(crate) on_disk: Option<crate::commands::Stamp>,
+    /// The files opened last, newest first. The menu lists no more than the person prefers.
     pub(crate) recent: Vec<PathBuf>,
     requests: Vec<AppRequest>,
     renderer: Option<PaneRenderer>,
     /// From the last frame, for drawing outside of one.
     pub(crate) gpu: Option<RenderState>,
     pub(crate) pixels_per_point: f32,
-    themed: bool,
+    /// Theme, accent and tooltip delay in force.
+    themed: Option<(crate::prefs::ThemeKind, egui::Color32, f64)>,
+    /// The size of the window in points at a scale of 1.
+    window_size: egui::Vec2,
     pub(crate) frame: u64,
 }
 
 impl Default for Shell {
     fn default() -> Self {
         let engine = Engine::default();
-        let specs = engine.specs().copied().chain(SHELL_COMMANDS.iter().map(|c| c.spec));
+        let specs = engine.specs().copied().chain(shell_commands().map(|c| c.spec));
         let registry = Registry::new(specs).unwrap_or_else(|e| {
             debug_assert!(false, "{e}");
             Registry::default()
@@ -162,6 +184,7 @@ impl Default for Shell {
             hotbox: None,
             context: None,
             shortcuts: None,
+            preferences: None,
             scrub: None,
             shelf_drag: None,
             shelf_rect: None,
@@ -170,11 +193,16 @@ impl Default for Shell {
             hover: None,
             hover_key: None,
             last_click: None,
+            anchor: None,
+            doubled: None,
             menu_was_open: false,
             gesture: None,
             hovered_pane: None,
             typing: false,
-            space: None,
+            down: Vec::new(),
+            button_edit: None,
+            order: crate::order::Order::default(),
+            recovery: Recovery::default(),
             used: VecDeque::new(),
             ran: 0,
             field_edit: None,
@@ -187,7 +215,8 @@ impl Default for Shell {
             renderer: None,
             gpu: None,
             pixels_per_point: 1.0,
-            themed: false,
+            themed: None,
+            window_size: egui::vec2(1600.0, 1000.0),
             frame: 0,
         }
     }
@@ -256,8 +285,7 @@ impl Shell {
         if let Some(why) = (spec.support)().reason().or(self.value_support(&call.command, &call.params).reason()) {
             return Err(CommandError::Unavailable(why.to_owned()));
         }
-        let cmd =
-            SHELL_COMMANDS.iter().find(|c| c.spec.id == spec.id).ok_or_else(|| CommandError::Unknown(call.command.clone()))?;
+        let cmd = shell_commands().find(|c| c.spec.id == spec.id).ok_or_else(|| CommandError::Unknown(call.command.clone()))?;
         if let Some(why) = spec.needs.missing(self.engine.selection(), self.engine.document()) {
             return Err(CommandError::NeedsSelection(why));
         }
@@ -330,6 +358,16 @@ impl Shell {
         self.status = Status { level: StatusLevel::Warning, message: message.into() };
     }
 
+    /// Says something in a window that has to be closed.
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.dialog = Some(Dialog::Notice { text: text.into() });
+    }
+
+    /// The file to begin with when none is named, if that is what the person prefers.
+    pub fn file_to_reopen(&self) -> Option<PathBuf> {
+        self.recent.first().filter(|f| self.prefs.open_last && f.is_file()).cloned()
+    }
+
     /// Whether a command can run now with these parameters, and why not.
     pub fn availability(&self, command: &str, params: &Map<String, Value>) -> Availability {
         let Some(spec) = self.registry.get(command) else {
@@ -359,7 +397,7 @@ impl Shell {
     pub fn profile(&self) -> Profile {
         let mut p = Profile { options: self.engine.options.clone(), recent_files: self.recent.clone(), ..Profile::default() };
         for (name, v) in [
-            ("keymap", serde_json::to_value(&self.keymap)),
+            ("keymap", Ok(self.keymap.changes())),
             ("shelves", serde_json::to_value(&self.shelves)),
             ("workspace", serde_json::to_value(self.saved_workspace())),
         ] {
@@ -372,14 +410,26 @@ impl Shell {
     pub fn apply_profile(&mut self, p: Profile) -> Vec<String> {
         let mut bad = Vec::new();
         self.engine.options = p.options;
+        let known: Vec<_> = self.registry.iter().copied().collect();
+        for s in known {
+            let wrong = self.engine.options.drop_invalid(s.id, s.params);
+            bad.extend(wrong.into_iter().map(|e| format!("options of {}: {e}", s.id)));
+        }
         self.recent = p.recent_files;
-        self.adopt_options();
+        self.adopt_options(&mut bad);
         let read = |name: &str| p.sections.get(name).cloned();
         if let Some(v) = read("keymap") {
-            serde_json::from_value(v).map(|k| self.keymap = k).unwrap_or_else(|e| bad.push(format!("keymap: {e}")));
+            match Keymap::from_changes(&v) {
+                Ok((k, wrong)) => {
+                    self.keymap = k;
+                    bad.extend(wrong.into_iter().map(|e| format!("keymap: {e}")));
+                }
+                Err(e) => bad.push(format!("keymap: {e}")),
+            }
         }
         if let Some(v) = read("shelves") {
             serde_json::from_value(v).map(|s| self.shelves = s).unwrap_or_else(|e| bad.push(format!("shelves: {e}")));
+            self.shelves.active = self.shelves.active.min(self.shelves.shelves.len().saturating_sub(1));
         }
         if let Some(v) = read("workspace") {
             serde_json::from_value(v).map(|w| self.restore_workspace(w)).unwrap_or_else(|e| bad.push(format!("workspace: {e}")));
@@ -388,18 +438,53 @@ impl Shell {
     }
 
     /// Grid and preferences live in the saved options of their commands.
-    fn adopt_options(&mut self) {
+    fn adopt_options(&mut self, bad: &mut Vec<String>) {
         for id in ["display.grid", prefs::COMMAND] {
-            if self.engine.options.get(id).is_some() && self.execute(&CommandCall::new(id)).is_err() {
-                self.engine.options.reset(id);
+            if self.engine.options.get(id).is_none() {
+                continue;
+            }
+            // Values that are each allowed may still not go together, or not be a colour.
+            while let Err(e) = self.execute(&CommandCall::new(id)) {
+                bad.push(format!("options of {id}: {e}"));
+                let mut left = self.engine.options.get(id).cloned().unwrap_or_default();
+                let named = matches!(&e, CommandError::BadParameter { name, .. } if left.remove(name).is_some());
+                if named {
+                    self.engine.options.put(id, left);
+                } else {
+                    self.engine.options.reset(id);
+                    break;
+                }
             }
         }
+        // Settings are read before a file is, so this is the empty scene of the start.
+        if self.file.is_none() && !self.engine.is_dirty() {
+            let doc = self.new_document();
+            self.engine.load_document(doc, false);
+        }
+    }
+
+    /// Puts the grid on screen as its saved options say.
+    pub(crate) fn apply_grid_options(&mut self) {
+        let visible = self.grid.visible;
+        self.execute(&CommandCall::new("display.grid")).ok();
+        self.grid.visible = visible;
+    }
+
+    /// An empty scene in the preferred unit.
+    pub(crate) fn new_document(&self) -> mesh_scene::Document {
+        let mut doc = mesh_scene::Document::new();
+        doc.display_unit = self.prefs.new_scene_unit;
+        doc
     }
 
     pub(crate) fn set_prefs(&mut self, new: Prefs) {
         self.prefs = new;
-        // The options always say what is in force.
-        self.engine.options.save(prefs::COMMAND, prefs::PARAMS, &new.params());
+        // The options always say what is in force, and only what is not as it came. Those of a newer
+        // version are not ours to drop.
+        let mut kept = self.engine.options.get(prefs::COMMAND).cloned().unwrap_or_default();
+        kept.retain(|name, _| prefs::PARAMS.iter().all(|p| p.name != name));
+        kept.extend(new.changed().0);
+        self.engine.options.put(prefs::COMMAND, kept);
     }
 
     fn saved_workspace(&self) -> SavedWorkspace {
@@ -434,20 +519,43 @@ impl Shell {
         }
     }
 
+    /// The largest scale that leaves the window enough points to be worked in.
+    pub(crate) fn largest_scale(&self) -> f64 {
+        let s = self.window_size / egui::vec2(640.0, 400.0);
+        f64::from(s.min_elem()).clamp(1.0, 3.0)
+    }
+
+    /// The scale of the interface: as preferred, unless the window is too small for it.
+    pub(crate) fn effective_scale(&self) -> f64 {
+        self.prefs.ui_scale.min(self.largest_scale())
+    }
+
     // Frame.
 
     /// Draws the interface and handles the input of one frame. `gpu` must be the same every time.
     pub fn ui(&mut self, ui: &mut Ui, gpu: &RenderState) {
         let ctx = ui.ctx().clone();
-        if !self.themed {
-            crate::theme::apply(&ctx);
-            self.themed = true;
+        let look = (self.prefs.theme, self.prefs.accent, self.prefs.tooltip_delay);
+        if self.themed.replace(look) != Some(look) {
+            crate::theme::apply(&ctx, look.0, look.1, look.2 as f32);
+            // The keys for it are in the key map.
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        }
+        let clicks = self.prefs.double_click_time;
+        if ctx.options(|o| o.input_options.max_double_click_delay) != clicks {
+            ctx.options_mut(|o| o.input_options.max_double_click_delay = clicks);
+        }
+        self.window_size = ctx.content_rect().size() * ctx.zoom_factor();
+        let scale = self.effective_scale() as f32;
+        if ctx.zoom_factor() != scale {
+            ctx.set_zoom_factor(scale);
         }
         self.gpu.get_or_insert_with(|| gpu.clone());
         self.pixels_per_point = ctx.pixels_per_point();
         self.frame += 1;
         self.help = widgets::help(&ctx).unwrap_or_default();
         widgets::begin(&ctx);
+        self.begin_order();
         self.menu_was_open = egui::Popup::is_any_open(&ctx) || self.context.is_some();
         crate::input::handle(self, &ctx);
 
@@ -480,6 +588,7 @@ impl Shell {
         crate::menu_bar::show_tear_offs(self, &ctx);
         crate::option_box::show(self, &ctx);
         crate::shortcuts::show(self, &ctx);
+        crate::preferences::show(self, &ctx);
         crate::hotbox::show(self, &ctx);
         crate::radial::show_context_list(self, &ctx);
         crate::menu_bar::drag_to_shelf(self, &ctx);
@@ -488,6 +597,8 @@ impl Shell {
             // The field is gone, so nothing else would end the typing.
             self.finish_typing().ok();
         }
+        self.end_order(&ctx);
         self.typing = ctx.text_edit_focused();
+        self.keep_recovery_copy(&ctx);
     }
 }

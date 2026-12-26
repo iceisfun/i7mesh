@@ -14,7 +14,7 @@ mod scene_record;
 mod snapshot;
 
 pub use container::object_digest;
-pub use export::{ExportReport, ExportScope, ObjOptions, StlOptions, export_obj, export_stl};
+pub use export::{ExportReport, ExportScope, ObjOptions, StlOptions, UpAxis, export_obj, export_stl};
 pub use import::{ImportedObject, ObjImport, ObjImportOptions, import_obj};
 pub use polygon::{decode_polygon, encode_polygon};
 pub use profile::Profile;

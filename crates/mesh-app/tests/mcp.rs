@@ -114,6 +114,22 @@ fn an_agent_can_look_click_and_check() {
 }
 
 #[test]
+fn an_agent_can_drill_a_hole() {
+    let mut m = Mcp::small();
+    let mut run = |command: &str, params: Value| m.ok("run_command", json!({"command": command, "params": params}));
+    run("create.box", json!({"name": "Plate", "width": "40 mm", "height": "5 mm", "depth": "40 mm"}));
+    run("create.cylinder", json!({"name": "Drill", "radius": "4 mm", "height": "20 mm", "segments": 24}));
+    run("select.set", json!({"items": {"nodes": ["Plate", "Drill"]}}));
+    let r = run("mesh.boolean_difference", json!({}));
+    assert!(r.to_string().contains("Difference: Plate minus Drill"), "{r}");
+    assert_eq!(run("mesh.validate", json!({}))["message"], "No findings");
+    let mesh = m.ok("get_mesh", json!({"node": "Plate", "summary": true}));
+    assert_eq!((&mesh["closed"], &mesh["euler"]), (&json!(true), &json!(0)));
+    let hole = 12.0 * 0.004_f64.powi(2) * (std::f64::consts::TAU / 24.0).sin();
+    assert!((mesh["volume"].as_f64().unwrap() - 0.005 * (0.04 * 0.04 - hole)).abs() < 1e-14, "{mesh}");
+}
+
+#[test]
 fn mistakes_are_explained() {
     let mut m = Mcp::small();
     assert!(m.fails("run_command", json!({"command": "create.box", "params": {"width": 0}})).contains("width"));
@@ -123,6 +139,25 @@ fn mistakes_are_explained() {
     m.ok("click_widget", json!({"widget": "menu.edit"}));
     let why = m.fails("click_widget", json!({"widget": "item.edit.undo"}));
     assert!(why.starts_with("'item.edit.undo' is disabled: ") && !why.ends_with("no reason"), "{why}");
+}
+
+#[test]
+fn an_agent_can_change_keys_and_preferences_and_look_into_disabled_tools() {
+    let mut m = Mcp::small();
+    m.ok("run_command", json!({"command": "preferences.set", "params": {"theme": "light", "pick_reach": 12}}));
+    let p = m.ok("run_command", json!({"command": "preferences.get"})).to_string();
+    assert!(p.contains("light") && p.contains("pick_reach"), "{p}");
+    m.ok("run_command", json!({"command": "keys.bind", "params": {"keys": "Ctrl+K", "command": "create.box"}}));
+    m.ok("key", json!({"key": "K", "modifiers": ["ctrl"]}));
+    assert!(m.ok("get_scene", json!({})).to_string().contains("Box1"));
+    let why = m.fails("run_command", json!({"command": "keys.bind", "params": {"keys": "Ctrl+K", "command": "create.cone"}}));
+    assert!(why.contains("Ctrl+K") && why.contains("create.box"), "{why}");
+
+    m.ok("run_command", json!({"command": "select.clear"}));
+    assert!(m.fails("click_widget", json!({"widget": "tool.multi_cut"})).contains("is disabled"));
+    m.ok("click_widget", json!({"widget": "tool.multi_cut", "double": true}));
+    let found = m.ok("find_widgets", json!({"prefix": "options.tool.multi_cut."})).to_string();
+    assert!(found.contains("options.tool.multi_cut.error"), "{found}");
 }
 
 #[test]

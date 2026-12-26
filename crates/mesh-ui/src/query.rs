@@ -47,7 +47,13 @@ impl Shell {
                             max: p.max,
                         })
                         .collect(),
-                    shortcuts: self.keymap().bindings.iter().filter(|b| b.command == s.id).map(|b| b.keys.to_string()).collect(),
+                    shortcuts: self
+                        .keymap()
+                        .bindings()
+                        .iter()
+                        .filter(|b| b.command == s.id)
+                        .map(|b| b.keys.to_string())
+                        .collect(),
                     enabled: a.enabled,
                     reason: a.reason,
                     implemented: (s.support)().is_ready(),
@@ -142,6 +148,7 @@ impl Shell {
         windows.extend(self.tear_offs.iter().map(|t| format!("palette.{}", t.menu)));
         for (open, id) in [
             (self.shortcuts.is_some(), "dialog.shortcuts"),
+            (self.preferences.is_some(), "dialog.preferences"),
             (self.context.is_some(), "context"),
             (self.hotbox.is_some(), "hotbox"),
         ] {

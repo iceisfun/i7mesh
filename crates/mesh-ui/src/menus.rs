@@ -49,7 +49,9 @@ pub(crate) struct Item {
     pub asks: bool,
     /// Shows an option square.
     pub options: bool,
+    /// The first of the keys.
     pub shortcut: String,
+    pub keys: Vec<String>,
 }
 
 impl Entry {
@@ -76,10 +78,12 @@ impl Entry {
         if asks {
             label.push_str("...");
         }
+        let keys = shell.keymap().shortcuts(command, &shown);
         Some(Item {
             reason: shell.availability(command, &call.params).reason,
             checked: shell.is_checked(&call),
-            shortcut: shell.keymap().shortcuts(command, &shown).into_iter().next().unwrap_or_default(),
+            shortcut: keys.first().cloned().unwrap_or_default(),
+            keys,
             help: spec.help,
             options: fixed.is_none() && spec.has_options(),
             call,
@@ -117,6 +121,7 @@ static FILE: Menu = Menu {
         Line,
         Run("file.save"),
         Run("file.save_as"),
+        Run("file.recover"),
         Line,
         Sub(&Menu { id: "import", label: "Import", entries: &[Run("file.import_obj"), Run("file.import_stl")] }),
         Sub(&Menu {
@@ -168,6 +173,9 @@ static EDIT: Menu = Menu {
                 with("document.set_unit", "Feet", "unit", "ft"),
             ],
         }),
+        Line,
+        Run("window.shortcuts"),
+        Run("window.preferences"),
     ],
 };
 
@@ -246,9 +254,15 @@ static SELECT: Menu = Menu {
         Line,
         Run("select.grow"),
         Run("select.shrink"),
+        Run("select.grow_loop"),
+        Run("select.shrink_loop"),
         Run("select.edge_loop"),
         Run("select.edge_ring"),
+        Run("select.face_loop"),
+        Run("select.vertex_loop"),
+        Run("select.loop_between"),
         Run("select.border"),
+        Run("select.rim"),
         Run("select.shell"),
         Run("select.perimeter"),
         Run("select.shortest_path"),
@@ -392,6 +406,15 @@ static WINDOW: Menu = Menu {
         Line,
         Run("window.shortcuts"),
         Run("window.preferences"),
+        Sub(&Menu {
+            id: "ui_scale",
+            label: "Interface Scale",
+            entries: &[
+                with("window.ui_scale", "Larger", "step", "larger"),
+                with("window.ui_scale", "Smaller", "step", "smaller"),
+                with("window.ui_scale", "100 %", "step", "normal"),
+            ],
+        }),
     ],
 };
 
@@ -549,14 +572,16 @@ mod tests {
         "modify.set_pivot",
         "edit_mesh.cut",
         "select.load_set",
-        // Shelf, toolbox and shortcut windows, or only of use with parameters.
+        // Shelf, toolbox, hotkey and preferences windows, the recovery dialog, or only of use with parameters.
         "shelf.",
         "keys.",
         "tool.handle_size",
         "view.camera",
         "window.options",
         "window.tear_off",
-        "preferences.set",
+        "preferences.",
+        "options.",
+        "file.discard_recovered",
     ];
 
     #[test]
@@ -607,7 +632,7 @@ mod tests {
             visit(&shell, m, &mut Vec::new());
         }
         assert!(find("boolean").is_some() && find("nope").is_none());
-        for b in &shell.keymap().bindings {
+        for b in shell.keymap().bindings() {
             assert!(shell.registry().get(&b.command).is_some(), "key {} runs unknown {}", b.keys, b.command);
         }
     }

@@ -341,8 +341,8 @@ mod tests {
         let code = |x: Result<CommandOutcome, CommandError>| x.unwrap_err().code();
         assert_eq!(code(e.run(&CommandCall::new("no.such"))), "unknown_command");
         assert_eq!(code(e.run(&CommandCall::new("create.box").with("widht", 1))), "bad_parameter");
-        assert_eq!(code(e.run(&CommandCall::new("mesh.boolean_union"))), "unavailable");
         assert_eq!(e.revision(), r);
+        assert_eq!(code(e.run(&CommandCall::new("mesh.boolean_union"))), "needs_selection");
         e.run(&CommandCall::new("select.clear")).unwrap();
         assert_eq!(code(e.run(&CommandCall::new("edit.delete"))), "needs_selection");
         assert_eq!(e.availability("edit.delete").reason.as_deref(), Some("Select something first"));
