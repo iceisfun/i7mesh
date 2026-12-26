@@ -428,7 +428,9 @@ impl Engine {
                 let params = self.resolve(&cmd.spec, &s.call)?;
                 self.restore_selection(s.call.targets.is_some().then_some(s.base.selection), &mut after);
                 self.publish(&cmd, after, outcome.message.clone());
-                if cmd.spec.repeatable {
+                // What was pulled by hand is not repeated: after Extrude and a drag, Repeat Last extrudes
+                // again and leaves the new faces where they are made.
+                if cmd.spec.repeatable && s.kind != SessionKind::Drag {
                     self.last_repeatable = Some(CommandCall { command: s.call.command, params: params.0, targets: None });
                 }
                 self.revision += 1;

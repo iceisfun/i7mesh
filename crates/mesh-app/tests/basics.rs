@@ -881,3 +881,25 @@ fn save_reopen_and_export() {
     let faces: usize = app.content().1.iter().map(|m| m.faces.len()).sum();
     assert_eq!((count("o "), count("f ")), (3, faces));
 }
+
+#[test]
+fn repeat_after_extrude_and_a_drag_extrudes_again_without_the_drag() {
+    let mut app = one_box();
+    app.run("select.mode", json!({"mode": "face"}));
+    let top = app.face_towards("Box1", [0.0, 1.0, 0.0]);
+    app.run("select.set", json!({"items": {"nodes": ["Box1"], "faces": [top.id]}}));
+    let height = |app: &mut App| app.mesh("Box1").vertices.iter().map(|v| v.position[1]).fold(f64::MIN, f64::max);
+    let start = height(&mut app);
+    key(&mut app, "E", &["ctrl"]);
+    let extruded = height(&mut app);
+    let faces = app.mesh("Box1").faces.len();
+    key(&mut app, "W", &[]);
+    let handle = "pane.front.gizmo.axis_y";
+    app.drag(json!({"widget": handle}), json!({"widget": handle, "offset": [0, -40]}), &[]);
+    let dragged = height(&mut app);
+    assert!(dragged > extruded, "the drag pulls the face out");
+    key(&mut app, "G", &[]);
+    assert!(app.mesh("Box1").faces.len() > faces, "G extrudes again");
+    // By the thickness of the extrude, not by that of the drag as well.
+    assert!((height(&mut app) - dragged - (extruded - start)).abs() < 1e-9);
+}
