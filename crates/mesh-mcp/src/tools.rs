@@ -317,9 +317,18 @@ pub(crate) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "run_command",
-        description: "Run a command, exactly like its menu item. Undoable commands make one undo entry.",
+        description: "Run a command, exactly like its menu item. Undoable commands make one undo entry. mesh.boolean_difference with \
+            {live: true} keeps the cutters, and the result follows when one is changed.",
         read_only: false,
-        schema: || command(&["command"]),
+        schema: || {
+            let mut s = command(&["command"]);
+            s["properties"]["wait"] = json!({
+                "type": "boolean",
+                "description": "Default true: answer with the result. With false, a boolean of dense meshes goes on in the \
+                    background after {pending: true}; get_ui shows it under work, edit.cancel_work stops it"
+            });
+            s
+        },
         plan: |a| Ok(Plan::Call("command.run", a)),
     },
     Tool {
@@ -343,7 +352,8 @@ pub(crate) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_scene",
-        description: "The hierarchy with transforms, world boxes and mesh sizes.",
+        description: "The hierarchy with transforms, world boxes and mesh sizes. The target of a live boolean has `boolean` with its \
+            state (current, working, failed with a reason) and cutters, a cutter has `cuts`.",
         read_only: true,
         schema: nothing,
         plan: |a| Ok(Plan::Call("scene.get", a)),
@@ -382,7 +392,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_ui",
-        description: "Panes and cameras, active tool, open windows, status and help line.",
+        description: "Panes and cameras, active tool, open windows, status and help line, and what is being computed.",
         read_only: true,
         schema: nothing,
         plan: |a| Ok(Plan::Call("ui.state", a)),

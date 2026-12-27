@@ -53,6 +53,16 @@ const ICONS: &[(&str, &str)] = &[
     ("mesh.boolean_union", "f 8 8 62 8 62 38 92 38 92 92 38 92 38 62 8 62"),
     ("mesh.boolean_difference", "f 8 8 62 8 62 38 38 38 38 62 8 62|h 38 38 92 38 92 92 38 92"),
     ("mesh.boolean_intersection", "p 8 8 62 8 62 62 8 62|p 38 38 92 38 92 92 38 92|a 38 38 62 38 62 62 38 62"),
+    (
+        "mesh.boolean_swap",
+        "p 8 8 50 8 50 50 8 50|f 50 50 92 50 92 92 50 92|l 62 18 82 18 82 36|a 82 44 74 32 90 32|l 38 82 18 82 18 64|a 18 56 10 68 26 68",
+    ),
+    ("mesh.boolean_release", "p 8 30 50 30 50 92 8 92|h 58 8 92 8 92 42 58 42|l 40 60 66 34|a 72 28 56 32 68 44"),
+    ("mesh.boolean_bake", "f 8 40 62 40 62 62 40 62 40 92 8 92|l 74 8 74 34|a 74 44 64 30 84 30"),
+    ("select.cut_faces", "p 8 8 62 8 62 38 92 38 92 92 8 92|a 38 38 62 38 62 62 92 62 92 74 50 74 50 50 38 50"),
+    ("select.boolean_partner", "p 8 8 52 8 52 52 8 52|h 48 48 92 48 92 92 48 92|a 62 10 90 10 90 38"),
+    // A target of a live boolean: a body with a bite, and what bites.
+    ("boolean.target", "f 6 6 94 6 94 40 50 40 50 94 6 94|p 62 54 94 54 94 94 62 94"),
     ("mesh.triangulate", "p 10 14 90 14 90 86 10 86|l 10 86 90 14"),
     ("mesh.validate", "c 42 42 30|l 64 64 92 92|l 28 42 38 53 57 31"),
     ("mesh.cleanup", "l 88 8 52 50|p 40 44 58 62 40 92 8 60|l 30 70 40 80"),

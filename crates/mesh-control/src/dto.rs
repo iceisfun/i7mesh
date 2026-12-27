@@ -55,6 +55,9 @@ pub struct SessionDto {
     /// Why the preview is not valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The preview is still being computed.
+    #[serde(default)]
+    pub working: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -92,9 +95,33 @@ pub struct NodeDto {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeDto>,
+    /// For the target of a live boolean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boolean: Option<BooleanDto>,
+    /// The nodes that this one cuts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<String>,
     /// World box of the subtree, `[min, max]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<[[f64; 3]; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BooleanDto {
+    /// `current`, `working` or `failed`. In the last two the mesh is an older result.
+    pub state: String,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// In the order in which they are applied.
+    pub cutters: Vec<CutterDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutterDto {
+    pub node: String,
+    /// `union`, `difference` or `intersection`.
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,6 +244,19 @@ pub struct UiDto {
     pub status: StatusDto,
     /// A text field has the keyboard.
     pub text_focus: bool,
+    /// What is being computed on another thread.
+    #[serde(default)]
+    pub work: Option<WorkDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkDto {
+    /// Of the command.
+    pub label: String,
+    /// Which of its meshes, from 1.
+    pub step: usize,
+    pub of: usize,
+    pub seconds: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

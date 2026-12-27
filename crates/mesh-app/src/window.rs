@@ -1,4 +1,4 @@
-use crate::driver::{Driver, InputFrame, Step, status};
+use crate::driver::{Driver, InputFrame, PATIENCE, Reply, Step};
 use crate::gpu::{Alarm, adapter_name};
 use crate::{Args, Incoming, Settings, image_out, watch, window_setup};
 use egui::{ColorImage, Context, Event, RawInput, Ui, ViewportBuilder, ViewportCommand};
@@ -23,8 +23,19 @@ struct Job {
 }
 
 enum Work {
-    Frames { frames: VecDeque<InputFrame>, answer: Option<Answer>, settle: u32 },
-    Screenshot { params: ScreenshotParams, image: Receiver<Arc<ColorImage>>, since: Instant },
+    /// `until` is when to give up what is being computed.
+    Frames {
+        frames: VecDeque<InputFrame>,
+        reply: Option<Reply>,
+        wait: bool,
+        until: Instant,
+        settle: u32,
+    },
+    Screenshot {
+        params: ScreenshotParams,
+        image: Receiver<Arc<ColorImage>>,
+        since: Instant,
+    },
 }
 
 /// The eframe application. One control request is worked on at a time.
@@ -122,7 +133,10 @@ impl WindowApp {
                     ctx.request_repaint();
                     return;
                 }
-                Step::Frames { frames, answer } => Work::Frames { frames: frames.into(), answer, settle: 3 },
+                Step::Frames { frames, reply, wait } => {
+                    let until = Instant::now() + PATIENCE;
+                    Work::Frames { frames: frames.into(), reply: Some(reply), wait, until, settle: 3 }
+                }
                 Step::Screenshot(params) => {
                     let (tx, image) = channel();
                     let again = ctx.clone();
@@ -259,7 +273,18 @@ impl WindowApp {
     fn advance(&mut self, ctx: &Context) {
         let Some(job) = &mut self.job else { return };
         let answer = match &mut job.work {
-            Work::Frames { frames, answer, settle } => {
+            Work::Frames { frames, reply, wait, until, settle } => {
+                // Escape still works, and stops what is being computed.
+                let open = reply.as_ref().is_some_and(|r| r.is_open(&self.shell));
+                let late = Instant::now() >= *until;
+                if frames.is_empty() && late {
+                    self.shell.give_up_work();
+                } else if frames.is_empty() && (open || *wait && self.shell.is_working()) {
+                    // What it shows has to settle as well.
+                    *settle = 3;
+                    ctx.request_repaint_after(Duration::from_millis(15));
+                    return;
+                }
                 ctx.request_repaint();
                 if !frames.is_empty() {
                     return;
@@ -268,7 +293,7 @@ impl WindowApp {
                     *settle -= 1;
                     return;
                 }
-                answer.take().unwrap_or_else(|| status(&self.shell, ctx))
+                reply.take().unwrap_or(Reply::Status).give(&mut self.shell, ctx)
             }
             Work::Screenshot { params, image, since } => match image.try_recv() {
                 Ok(i) => {
@@ -317,6 +342,8 @@ impl eframe::App for WindowApp {
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Here as well as when drawing, as below.
+        self.shell.poll_work(ctx);
         self.heed(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);

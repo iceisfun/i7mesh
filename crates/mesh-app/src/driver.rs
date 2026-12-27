@@ -6,10 +6,11 @@ use mesh_control::{
     Button, ControlError, HelloDto, KeyAction, Method, Modifier, PROTOCOL_VERSION, Place, PointerAction, PointerParams,
     ResizeParams, ScreenshotParams,
 };
-use mesh_scene::{CommandError, CommandOutcome, SessionKind};
+use mesh_scene::{CommandError, CommandOutcome, JobId, SessionKind};
 use mesh_ui::{Shell, control_error, widgets};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 type Answer = Result<Value, ControlError>;
 
@@ -25,11 +26,12 @@ pub struct InputFrame {
 /// What the host has to do for a request.
 #[derive(Debug)]
 pub enum Step {
-    /// Show these frames, then more until the interface is at rest, then answer. Without an answer
-    /// the resulting status is reported.
+    /// Show these frames, then more until the interface is at rest and the reply is known, then answer. With `wait`
+    /// it is at rest when nothing is being computed any more. See [`PATIENCE`].
     Frames {
         frames: Vec<InputFrame>,
-        answer: Option<Answer>,
+        reply: Reply,
+        wait: bool,
     },
     /// Nothing on screen changes.
     Answer(Answer),
@@ -37,6 +39,56 @@ pub enum Step {
     Screenshot(ScreenshotParams),
     Shutdown,
 }
+
+/// What the answer to a request is, once its frames are shown.
+#[derive(Debug)]
+pub enum Reply {
+    /// The status line.
+    Status,
+    Ready(Answer),
+    /// This, with what was found out about live booleans since.
+    Outcome(CommandOutcome),
+    /// How this command ended.
+    Job(JobId),
+    /// The edit in progress, or why its values are wrong. The serial number is that of one just begun, which goes away
+    /// when it cannot be shown.
+    Session(Option<u64>),
+}
+
+impl Reply {
+    /// Whether what it tells is not known yet. While somebody drags, a result waits for the end of that.
+    pub fn is_open(&self, shell: &Shell) -> bool {
+        match self {
+            Reply::Job(id) => shell.engine().pending() == Some(*id),
+            Reply::Session(_) => shell.engine().session().is_some_and(|s| s.is_working()),
+            Reply::Status | Reply::Ready(_) | Reply::Outcome(_) => false,
+        }
+    }
+
+    pub fn give(self, shell: &mut Shell, ctx: &Context) -> Answer {
+        match self {
+            Reply::Status => json_of(json!({"status": shell.ui_dto(ctx).status})),
+            Reply::Ready(a) => a,
+            Reply::Outcome(o) => outcome(Ok(with_late(o, shell))),
+            Reply::Job(id) => match shell.take_result(id) {
+                Some(r) => outcome(r.map(|o| with_late(o, shell))),
+                None => Err(ControlError::new("busy", "the result waits for the end of another edit")),
+            },
+            Reply::Session(begun) => {
+                let session = shell.engine().session();
+                let error = session.and_then(|s| s.error()).map(control_error);
+                if error.is_some() && session.is_some_and(|s| Some(s.serial()) == begun) {
+                    shell.engine_mut().cancel_session();
+                }
+                error.map_or_else(|| json_of(shell.session_dto()), Err)
+            }
+        }
+    }
+}
+
+/// How long a request waits for what is being computed; then that is given up. A client may have less patience
+/// than the MCP server, which has 180 s.
+pub const PATIENCE: Duration = Duration::from_secs(150);
 
 const FRAME: f64 = 1.0 / 60.0;
 /// Between separate clicks, on top of the double-click time, so that they stay separate.
@@ -68,9 +120,17 @@ fn outcome(r: Result<CommandOutcome, CommandError>) -> Answer {
     r.map_err(|e| control_error(&e)).and_then(json_of)
 }
 
-/// The answer to a request that was only input.
-pub(crate) fn status(shell: &Shell, ctx: &Context) -> Answer {
-    json_of(json!({"status": shell.ui_dto(ctx).status}))
+fn with_late(mut o: CommandOutcome, shell: &mut Shell) -> CommandOutcome {
+    o.notes.extend(shell.take_late());
+    o
+}
+
+fn reply_to(r: Result<CommandOutcome, CommandError>, wait: bool) -> Reply {
+    match r {
+        Ok(CommandOutcome { pending: Some(id), .. }) if wait => Reply::Job(id),
+        Ok(o) => Reply::Outcome(o),
+        Err(e) => Reply::Ready(Err(control_error(&e))),
+    }
 }
 
 impl Driver {
@@ -95,7 +155,12 @@ impl Driver {
 
     pub fn start(&mut self, shell: &mut Shell, ctx: &Context, client: ClientId, method: Method) -> Step {
         let begins = matches!(method, Method::SessionBegin(_));
-        let step = self.plan(shell, ctx, method);
+        let left_alone = shell.is_working();
+        let mut step = self.plan(shell, ctx, method);
+        if let Ok(Step::Frames { wait, .. }) = &mut step {
+            // Not for something that nobody has waited for before: they want to go on meanwhile.
+            *wait &= !left_alone;
+        }
         if begins && step.is_ok() {
             // A failed begin leaves the one before, if any, alone.
             let now = shell.engine().session().filter(|s| s.kind() == SessionKind::Drag).map(|s| (client, s.serial()));
@@ -107,7 +172,8 @@ impl Driver {
     }
 
     fn plan(&mut self, shell: &mut Shell, ctx: &Context, method: Method) -> Result<Step, ControlError> {
-        let settle = |answer: Answer| Step::Frames { frames: Vec::new(), answer: Some(answer) };
+        let then = |reply: Reply| Step::Frames { frames: Vec::new(), reply, wait: true };
+        let settle = |answer: Answer| then(Reply::Ready(answer));
         Ok(match method {
             Method::Hello(_) => Step::Answer(json_of(HelloDto {
                 protocol: PROTOCOL_VERSION,
@@ -116,19 +182,30 @@ impl Driver {
                 mode: self.mode.clone(),
                 adapter: self.adapter.clone(),
             })),
-            Method::CommandRun(p) => settle(outcome(shell.dispatch(&Shell::call_from(p)?))),
+            Method::CommandRun(p) => {
+                let wait = p.wait;
+                let r = shell.dispatch(&Shell::call_from(p)?);
+                Step::Frames { frames: Vec::new(), reply: reply_to(r, wait), wait }
+            }
             Method::CommandList(p) => Step::Answer(json_of(shell.commands_dto(&p.prefix))),
             Method::SessionBegin(p) => {
+                let wait = p.wait;
                 let call = Shell::call_from(p)?;
                 shell.finish_typing().map_err(|e| control_error(&e))?;
-                let r = shell.engine_mut().begin_session(SessionKind::Drag, call);
-                settle(r.map_err(|e| control_error(&e)).and_then(|()| json_of(shell.session_dto())))
+                match shell.engine_mut().begin_session(SessionKind::Drag, call) {
+                    Ok(()) if wait => then(Reply::Session(shell.engine().session().map(|s| s.serial()))),
+                    Ok(()) => Step::Frames { frames: Vec::new(), reply: Reply::Ready(json_of(shell.session_dto())), wait },
+                    Err(e) => settle(Err(control_error(&e))),
+                }
             }
             Method::SessionUpdate(p) => {
                 let r = shell.engine_mut().update_session(p.params);
-                settle(r.map_err(|e| control_error(&e)).and_then(|()| json_of(shell.session_dto())))
+                r.map_or_else(|e| settle(Err(control_error(&e))), |()| then(Reply::Session(None)))
             }
-            Method::SessionCommit(_) => settle(outcome(shell.engine_mut().commit_session())),
+            Method::SessionCommit(_) => {
+                shell.take_late();
+                then(reply_to(shell.engine_mut().commit_session(), true))
+            }
             Method::SessionCancel(_) => {
                 shell.engine_mut().cancel_session();
                 settle(json_of(shell.session_dto()))
@@ -171,7 +248,7 @@ impl Driver {
                     return Err(bad("at most 10000 frames of at most 60 seconds"));
                 }
                 let frame = InputFrame { events: Vec::new(), seconds: p.seconds };
-                Step::Frames { frames: vec![frame; p.frames as usize], answer: None }
+                Step::Frames { frames: vec![frame; p.frames as usize], reply: Reply::Status, wait: false }
             }
             Method::UiResize(p) => Step::Resize(p),
             Method::Screenshot(p) => Step::Screenshot(p),
@@ -195,7 +272,7 @@ impl Driver {
             frames.insert(0, change(self.held, m));
             frames.push(change(m, self.held));
         }
-        Step::Frames { frames, answer: None }
+        Step::Frames { frames, reply: Reply::Status, wait: true }
     }
 
     fn pointer(&mut self, shell: &Shell, ctx: &Context, p: &PointerParams) -> Result<Step, ControlError> {

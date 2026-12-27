@@ -1,6 +1,6 @@
 use crate::{StoreError, atomic};
 use mesh_core::{CornerId, DAffine3, DMat3, DVec2, DVec3, EdgeId, LengthUnit, NodeId, VertexId};
-use mesh_scene::Document;
+use mesh_scene::{Document, LiveState};
 use mesh_topology::{Face, PolyMesh, triangulate_face};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -108,11 +108,32 @@ fn collect<'a>(doc: &'a Document, scope: &ExportScope, up: UpAxis, r: &mut Expor
     if hidden > 0 {
         r.warnings.push(format!("{hidden} hidden objects below the chosen ones were left out"));
     }
+    // They are in the result already.
+    let cutters = doc.cutters();
+    let meshes = wanted.len();
+    wanted.retain(|n| !cutters.contains(n));
+    let left_out = meshes - wanted.len();
+    if left_out > 0 {
+        let what =
+            if left_out == 1 { "1 cutter of a live boolean was" } else { &format!("{left_out} cutters of live booleans were") };
+        r.warnings.push(format!("{what} left out"));
+    }
+    let live: HashMap<_, _> = doc.live_report().into_iter().map(|r| (r.shape, r.state)).collect();
     let mut names = HashSet::new();
     let mut out = Vec::new();
     let mut nested = false;
     for (depth, n) in doc.walk() {
         let Some(mesh) = doc.mesh_of(n.id).filter(|m| wanted.contains(&n.id) && !m.faces().is_empty()) else { continue };
+        let why = match n.shape().and_then(|s| live.get(&s)) {
+            None | Some(LiveState::Current) => None,
+            Some(LiveState::Working) => Some("it is still being cut".to_owned()),
+            Some(LiveState::Failed(why)) => {
+                Some(format!("it does not show its present cutters ({why}); correct that or bake it"))
+            }
+        };
+        if let Some(why) = why {
+            return Err(StoreError::CannotExport(format!("'{}': {why}", n.name)));
+        }
         nested |= depth > 0;
         let world = up.turn() * doc.world_matrix(n.id);
         let det = world.matrix3.determinant();
@@ -133,6 +154,7 @@ fn collect<'a>(doc: &'a Document, scope: &ExportScope, up: UpAxis, r: &mut Expor
     }
     if out.is_empty() {
         return Err(StoreError::NothingToExport(match scope {
+            _ if left_out > 0 => "there are only cutters of live booleans; choose what they cut, or bake it first".into(),
             ExportScope::Scene => "no mesh is shown".into(),
             ExportScope::Nodes(_) => "there is no mesh in the selection".into(),
         }));

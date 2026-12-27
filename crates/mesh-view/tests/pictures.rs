@@ -522,3 +522,40 @@ fn grid_lines_and_axis_lines_are_drawn_independently_in_every_view() {
         }
     }
 }
+
+#[test]
+fn cutters_of_live_booleans_are_see_through() {
+    for gpu in gpus() {
+        let mut p = Pane::new(ViewPreset::Front);
+        p.grid.visible = false;
+        (p.display.show_grid, p.display.show_axis_lines, p.display.show_origin) = (false, false, false);
+        let plate = p.run("create.box", json!({"width": 0.06, "height": 0.06, "depth": 0.01})).unwrap();
+        let pin = p.run("create.box", json!({"width": 0.02, "height": 0.02, "depth": 0.05})).unwrap();
+        let far = p.run("create.box", json!({"width": 0.01, "height": 0.01, "depth": 0.01, "position": [0, 0, -0.05]})).unwrap();
+        let (hole, beside, body) = (p.at([0.008, 0.008, 0.0]), p.at([0.0, 0.0, 0.0]), p.at([0.02, 0.02, 0.0]));
+        p.run("select.clear", json!({}));
+        let solid = p.shoot(&gpu, "cutter-before");
+        assert_eq!(solid.at(hole), solid.at(beside));
+        let call = CommandCall::new("mesh.boolean_difference").with("live", true);
+        p.engine.run(&call.on(mesh_scene::Targets::nodes([plate, pin]))).unwrap();
+        p.run("select.clear", json!({}));
+        let glass = p.shoot(&gpu, "cutter-live");
+        let sum = |c: [u8; 3]| c.iter().map(|v| i32::from(*v)).sum::<i32>();
+        let background = sum(glass.at(DVec2::splat(3.0)));
+        // Behind the pin there is nothing at one place and a small box at the other.
+        assert!(sum(glass.at(hole)) > background + 10 && sum(glass.at(hole)) < sum(solid.at(hole)) - 60, "a tint");
+        assert!(sum(glass.at(beside)) > sum(glass.at(hole)) + 60, "one sees what is behind it");
+        assert_eq!(glass.at(body), solid.at(body));
+
+        // The wall of the hole lies in the surface of the pin. Neither shows through the other in patches: the
+        // colour changes little from one point to the next.
+        p.view = View::new(Camera::new(ViewPreset::Perspective), DVec2::new(480.0, 400.0), 1.0);
+        p.engine.run(&CommandCall::new("edit.delete").on(mesh_scene::Targets::nodes([far]))).unwrap();
+        let slanted = p.shoot(&gpu, "cutter-slanted");
+        let wall = [[-0.01, 0.004, 0.003], [-0.01, -0.004, 0.003]].map(|w| p.at(w));
+        let steps: Vec<i32> = (0..20).map(|i| sum(slanted.at(wall[0].lerp(wall[1], f64::from(i) / 19.0)))).collect();
+        assert!(steps.windows(2).all(|s| s[0].abs_diff(s[1]) < 12), "{steps:?}");
+        p.display.xray = true;
+        assert!(slanted.different(&p.shoot(&gpu, "cutter-xray")) > 1000);
+    }
+}

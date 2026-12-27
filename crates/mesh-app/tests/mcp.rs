@@ -357,3 +357,22 @@ fn a_changed_file_is_replaced_only_on_request() {
     m.ok("save_scene", json!({"overwrite": true}));
     assert_eq!(m.ok("get_scene", json!({}))["dirty"], false);
 }
+
+#[test]
+fn a_dense_boolean_can_be_left_to_itself_and_stopped() {
+    let mut m = Mcp::small();
+    for (name, x) in [("A", "0 mm"), ("B", "4 mm")] {
+        let size = json!({"name": name, "radius": "1 cm", "segments": 200, "rings": 120, "position": [x, "3 mm", "2 mm"]});
+        m.ok("run_command", json!({"command": "create.sphere", "params": size}));
+    }
+    let union = |wait: bool| json!({"command": "mesh.boolean_union", "targets": {"nodes": ["A", "B"]}, "wait": wait});
+    assert_eq!(m.ok("run_command", union(false))["pending"], true);
+    assert_eq!(m.ok("get_ui", json!({}))["work"]["label"], "Union");
+    let e = m.fails("run_command", union(true));
+    assert!(e.contains("finish the current Union first"), "{e}");
+    m.ok("run_command", json!({"command": "edit.cancel_work"}));
+    assert_eq!(m.ok("get_ui", json!({}))["work"], Value::Null);
+    let r = m.ok("run_command", union(true));
+    assert_eq!((&r["changed"], &r["message"]), (&json!(true), &json!("Union: A with B")));
+    assert_eq!(m.ok("get_scene", json!({}))["nodes"].as_array().unwrap().len(), 1);
+}

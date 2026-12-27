@@ -27,6 +27,8 @@ pub(crate) struct OptionBox {
     bad: Option<String>,
     /// Why the preview shows nothing although the values are fine.
     failed: Option<String>,
+    /// The preview is being computed, or that was cancelled.
+    waits: Option<&'static str>,
     preview: Preview,
     /// Shown before; a name that has to be typed has the keyboard from the first frame on.
     shown: bool,
@@ -54,6 +56,7 @@ impl OptionBox {
             fields: Map::new(),
             bad: None,
             failed: None,
+            waits: None,
             preview: Preview::Wanted,
             shown: false,
             asks: first_to_type(spec).is_some(),
@@ -154,9 +157,12 @@ fn window(shell: &mut Shell, ctx: &Context, b: &mut OptionBox) -> bool {
             let mut focus = (!std::mem::replace(&mut b.shown, true)).then(|| first_to_type(&spec)).flatten();
             egui::Grid::new("fields").num_columns(2).show(ui, |ui| {
                 for p in shown(&spec) {
+                    let idle = p.idle_with.is_some_and(|o| b.fields.get(o) == Some(&Value::Bool(true)));
                     changed |= label(shell, ui, &format!("{id}.field.{}", p.name), p, &mut b.fields);
                     let v = b.fields.entry(p.name).or_insert(Value::Null);
-                    changed |= field(ui, &format!("{id}.field.{}", p.name), p, v, focus.take_if(|f| *f == p.name).is_some());
+                    let focus = focus.take_if(|f| *f == p.name).is_some();
+                    let r = ui.add_enabled_ui(!idle, |ui| field(ui, &format!("{id}.field.{}", p.name), p, v, focus));
+                    changed |= r.inner;
                     ui.end_row();
                 }
             });
@@ -175,10 +181,25 @@ fn window(shell: &mut Shell, ctx: &Context, b: &mut OptionBox) -> bool {
                 Some(why) => {
                     ui.colored_label(theme::of(ui.ctx()).error, why.as_str()).tag(format!("{id}.error"), why.as_str(), "label")
                 }
-                None => ui.label(spec.help),
+                None => match b.waits {
+                    Some(text) => ui.label(text).tag(format!("{id}.working"), text, "label"),
+                    None => ui.label(spec.help),
+                },
             };
+            // What it does that nobody would expect, such as the end of a live boolean.
+            if b.preview == Preview::Running {
+                for (i, text) in warnings(shell).iter().enumerate() {
+                    ui.colored_label(theme::of(ui.ctx()).accent, text).tag(format!("{id}.warning.{i}"), text, "label");
+                }
+            }
             if let Some(text) = targets(shell, &spec) {
-                ui.weak(&text).tag(format!("{id}.target"), &text, "label");
+                let order = picked_order(shell, &spec);
+                ui.horizontal(|ui| {
+                    ui.weak(&text).tag(format!("{id}.target"), &text, "label");
+                    if let Some(order) = order {
+                        swap_button(shell, ui, &format!("{id}.swap"), &order);
+                    }
+                });
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -262,7 +283,7 @@ fn refresh_preview(shell: &mut Shell, spec: &CommandSpec, b: &mut OptionBox) {
     let call = call(spec, b);
     let words = |e: CommandError| e.in_words(spec.params).to_string();
     b.bad = shell.engine().resolve(spec, &call).err().map(words);
-    b.failed = None;
+    (b.failed, b.waits) = (None, None);
     if b.preview == Preview::Wanted {
         // Without a preview (not implemented, or nothing a scene could show) this fails and leaves
         // the one of another box alone.
@@ -275,9 +296,20 @@ fn refresh_preview(shell: &mut Shell, spec: &CommandSpec, b: &mut OptionBox) {
         b.preview = if running { Preview::Running } else { Preview::Off };
     }
     if b.preview == Preview::Running {
-        let error = shell.engine().session().and_then(|s| s.error()).cloned();
-        b.failed = error.map(words).filter(|e| b.bad.as_ref() != Some(e));
+        let session = shell.engine().session();
+        b.waits = session.filter(|s| s.is_working()).map(|_| "Working...");
+        match session.and_then(|s| s.error()).cloned() {
+            // It can be applied all the same.
+            Some(CommandError::Cancelled(_)) => b.waits = Some("The preview was cancelled; a change starts it again"),
+            e => b.failed = e.map(words).filter(|e| b.bad.as_ref() != Some(e)),
+        }
     }
+}
+
+/// Those of the present preview, in one text for each.
+fn warnings(shell: &Shell) -> Vec<String> {
+    let outcome = shell.engine().session().and_then(|s| s.outcome());
+    outcome.into_iter().flat_map(|o| &o.notes).filter(|n| n.warning).map(|n| n.message.clone()).collect()
 }
 
 /// One undo entry; the settings become the saved options.
@@ -341,6 +373,27 @@ fn targets(shell: &Shell, spec: &CommandSpec) -> Option<String> {
     }
     let what = sel.mode.component().map_or(String::new(), |k| format!("{} of ", k.count_label(sel.components().len())));
     Some(format!("Works on: {what}{}", names.join(", ")))
+}
+
+/// The selected objects, where it matters which mesh comes first.
+fn picked_order(shell: &Shell, spec: &CommandSpec) -> Option<Vec<mesh_core::NodeId>> {
+    let state = shell.engine().committed();
+    in_order(state, spec.id)?;
+    Some(state.selection.objects().to_vec())
+}
+
+/// Makes the second of two selected meshes the target.
+fn swap_button(shell: &mut Shell, ui: &mut Ui, id: &str, order: &[mesh_core::NodeId]) {
+    let doc = &shell.engine().committed().doc;
+    let meshes: Vec<usize> = (0..order.len()).filter(|i| doc.mesh_of(order[*i]).is_some()).collect();
+    let [a, b] = meshes[..] else { return };
+    let r = ui.small_button("Swap").tag(id, "Swap", "button").help("Make the other one the target");
+    if r.clicked() {
+        let mut order = order.to_vec();
+        order.swap(a, b);
+        let items: Vec<_> = order.into_iter().map(mesh_scene::SelectionItem::object).collect();
+        shell.select(&items, mesh_scene::SelectOp::Replace);
+    }
 }
 
 /// The mesh that a command changes, if the order of selection decides that.

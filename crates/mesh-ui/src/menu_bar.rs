@@ -171,9 +171,9 @@ fn show_item(shell: &mut Shell, ui: &mut Ui, item: &Item, prefix: &str, extra: &
         let value = item.checked.map_or(Value::Null, Into::into);
         let r = ui.add_enabled(reason.is_none(), button);
         let r = r.tag_with(format!("{prefix}item.{}", item.key), item.label.as_str(), "button", reason, value);
-        let help = crate::keymap::with_keys(item.help, &item.keys);
+        let help = crate::keymap::with_keys(&item.help, &item.keys);
         let r = r.help(reason.unwrap_or(&help));
-        let ordered = shell.help_with_order(command, item.help);
+        let ordered = shell.help_with_order(command, &item.help);
         let r = match reason {
             Some(why) => r.on_disabled_hover_text(why),
             None if ordered != item.help => r.on_hover_text(ordered),

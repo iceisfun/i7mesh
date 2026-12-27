@@ -124,7 +124,7 @@ impl Baker {
         let mut mesh = (*shape.mesh).clone();
         mesh.transform(by);
         mesh.check()?;
-        let copy = Shape { id: ShapeId::new(), mesh: Arc::new(mesh), source: None, stored: None, ..shape.clone() };
+        let copy = Shape { id: ShapeId::new(), mesh: Arc::new(mesh), source: None, live: None, stored: None, ..shape.clone() };
         let new = doc.insert_shape(copy);
         self.done.insert(key, new);
         Ok(doc.assign_shape(n, new)?)
@@ -248,9 +248,11 @@ fn bake(s: &mut DocState) -> Result<CommandOutcome, CommandError> {
         if shared || s.doc.require(n)?.pin.is_some() {
             s.doc.make_unique(n)?;
         }
-        if let Some(x) = s.doc.shape_of(n).filter(|x| x.source.is_some()) {
-            let (id, mesh) = (x.id, (*x.mesh).clone());
-            baker.lost_inputs.push(s.doc.require(n)?.name.clone());
+        if let Some(x) = s.doc.shape_of(n).filter(|x| x.source.is_some() || x.live.is_some()) {
+            let (id, mesh, primitive) = (x.id, (*x.mesh).clone(), x.source.is_some());
+            if primitive {
+                baker.lost_inputs.push(s.doc.require(n)?.name.clone());
+            }
             s.doc.set_mesh(id, mesh, None)?;
         }
         let neutral = Transform { pivot, ..Transform::IDENTITY };

@@ -6,7 +6,7 @@
 
 use crate::View;
 use crate::camera::{Projector, ScreenSegment};
-use crate::pick::{Occurrence, PickFilter, Scene};
+use crate::pick::{Occurrence, PickFilter, Scene, leaves_out_cutters};
 use mesh_core::{ComponentId, ComponentKind, DVec2, DVec3, EdgeId};
 use mesh_scene::{Document, SelectionItem};
 
@@ -36,13 +36,19 @@ pub fn pick_rect(
     if a.cmpgt(b).any() {
         return Ok(Vec::new());
     }
-    let mut scene = Scene::new(view, doc, filter);
+    let found = pick_in(Scene::new(view, doc, filter), filter, a, b);
+    if found.is_empty() && leaves_out_cutters(doc, filter) {
+        return Ok(pick_in(Scene::with_cutters(view, doc, filter), filter, a, b));
+    }
+    Ok(found)
+}
+
+fn pick_in(mut scene: Scene<'_>, filter: &PickFilter<'_>, a: DVec2, b: DVec2) -> Vec<SelectionItem> {
     let touching = |o: &Occurrence| scene.may_touch(&o.world_bounds(), a, b, 1.0);
     let keep: Vec<bool> = scene.occurrences.iter().map(touching).collect();
     let mut keep = keep.into_iter();
     scene.occurrences.retain(|_| keep.next().unwrap_or(false));
-    let region = Region { scene: &scene, filter, min: a, max: b };
-    Ok(region.pick())
+    Region { scene: &scene, filter, min: a, max: b }.pick()
 }
 
 struct Region<'a> {

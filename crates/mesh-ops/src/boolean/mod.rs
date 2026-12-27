@@ -10,6 +10,7 @@ mod partition;
 mod rebuild;
 mod shared;
 
+use crate::watch::Watch;
 use crate::work::refuse;
 use crate::{Diagnostic, IdMap, OpError};
 use align::Plane;
@@ -19,6 +20,7 @@ use mesh_topology::PolyMesh;
 use rebuild::{Side, rebuild};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +46,8 @@ const TOLERANCE: f64 = 1e-8;
 /// With more triangles than this in both meshes together, the exact engine would keep the interface waiting for
 /// many seconds just to keep the edges of the first in a surface that both have.
 const EXACT_LIMIT: usize = 20_000;
+/// The same for fewer triangles: the exact engine gets this long when there is a result to fall back on.
+const EXACT_TIME: Duration = Duration::from_secs(60);
 
 /// Why this mesh encloses no volume, if it does not: the text continues a sentence that begins with
 /// the name of the mesh. Meshes that touch or cross themselves are fine.
@@ -83,11 +87,25 @@ pub fn not_solid(mesh: &PolyMesh) -> Option<Diagnostic> {
 /// Every face lies in one source face and has its material and uvs; new edges are hard where the
 /// surface turns by more than 30 degrees. Faces that end up in one plane stay separate.
 pub fn boolean(a: &PolyMesh, b: &PolyMesh, b_to_a: &DAffine3, kind: BooleanKind) -> Result<BooleanOutput, OpError> {
+    boolean_watched(a, b, b_to_a, kind, &Watch::default())
+}
+
+/// [`boolean`] that can be stopped from another thread. Not at once: on a mesh of 100000 faces some steps of the
+/// kernel take a third of a second. There is no limit to the time it takes; that is for whoever waits.
+pub fn boolean_watched(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    b_to_a: &DAffine3,
+    kind: BooleanKind,
+    watch: &Watch,
+) -> Result<BooleanOutput, OpError> {
+    watch.reach(0.0)?;
     let size = b_to_a.matrix3.determinant();
     if !b_to_a.is_finite() || !size.is_finite() || size == 0.0 {
         return Err(OpError::bad("transform", "flattens a mesh or is not finite"));
     }
     for (mesh, name) in [(a, "The first mesh"), (b, "The second mesh")] {
+        watch.check()?;
         if let Some(d) = not_solid(mesh) {
             // Only components of the first can be shown: that is the mesh being edited.
             return refuse(format!("{name} {}", d.message), if name == "The first mesh" { d.at } else { Vec::new() });
@@ -98,15 +116,17 @@ pub fn boolean(a: &PolyMesh, b: &PolyMesh, b_to_a: &DAffine3, kind: BooleanKind)
 
     let bounds = a.bounds().union(moved.bounds());
     let tolerance = TOLERANCE * bounds.size().length();
-    let first = Side::new(a, 0);
-    let second = Side::new(&moved, first.facets.len() as u32);
+    let first = Side::new(a, 0, watch)?;
+    let second = Side::new(&moved, first.facets.len() as u32, watch)?;
+    watch.reach(0.15)?;
     // Turned the right way before anything looks at which way the faces of the operands face.
     let place = |s: &Side<'_>| s.mesh.vertices().iter().map(|v| v.position).collect::<Vec<_>>();
     let mut wrong = [InsideOut::default(), InsideOut::default()];
     for (i, side) in [&first, &second].into_iter().enumerate() {
-        wrong[i] = kernel::inside_out(&soup(side, place(side), &HashSet::new()), i).map_err(|f| explain(&f))?;
+        wrong[i] = kernel::inside_out(&soup(side, place(side), &HashSet::new()), i, watch).map_err(|f| explain(&f))?;
     }
     let contacts = align::contacts(&planes(&first, &wrong[0].tags), &planes(&second, &wrong[1].tags), tolerance);
+    watch.check()?;
     let frame = contacts.frame;
     let back = frame.transpose();
     // About the middle, where numbers are small and rounding is least.
@@ -114,6 +134,7 @@ pub fn boolean(a: &PolyMesh, b: &PolyMesh, b_to_a: &DAffine3, kind: BooleanKind)
     let turn = |s: &Side<'_>| -> Vec<DVec3> { place(s).into_iter().map(|p| back * (p - middle)).collect() };
     let (mut p, mut q) = (turn(&first), turn(&second));
     align::snap(&mut p, &mut q, tolerance);
+    watch.check()?;
     let soups = [soup(&first, p, &wrong[0].tags), soup(&second, q, &wrong[1].tags)];
     // Where the operands have a piece of surface in common that stays in the result, it is the first one's.
     let shared = match kind {
@@ -121,7 +142,9 @@ pub fn boolean(a: &PolyMesh, b: &PolyMesh, b_to_a: &DAffine3, kind: BooleanKind)
         BooleanKind::Difference => contacts.back_to_back,
         BooleanKind::Intersection => false,
     };
-    let (solved, intact) = solve([&first, &second], &soups, kind, shared, tolerance).map_err(|f| explain(&f))?;
+    watch.reach(0.25)?;
+    let (solved, intact) = solve([&first, &second], &soups, kind, shared, tolerance, watch).map_err(|f| explain(&f))?;
+    watch.reach(0.6)?;
     if solved.soup.triangles.is_empty() {
         let why = match kind {
             BooleanKind::Union => "The union encloses nothing",
@@ -131,8 +154,9 @@ pub fn boolean(a: &PolyMesh, b: &PolyMesh, b_to_a: &DAffine3, kind: BooleanKind)
         return refuse(why, Vec::new());
     }
     let place = |p: DVec3| if frame == mesh_core::DMat3::IDENTITY { p } else { frame * p + middle };
-    let mut out = rebuild([&first, &second], &soups, &solved, tolerance, place)?;
+    let mut out = rebuild([&first, &second], &soups, &solved, tolerance, place, watch)?;
     out.diagnostics.extend(remarks(&solved, wrong.map(|w| w.matters), &out, a, kind));
+    watch.reach(1.0)?;
     if !intact {
         let text = "Where the meshes share a surface, the faces of the second mesh replace some of the first mesh";
         out.diagnostics.push(Diagnostic { warning: true, ..Diagnostic::note(text, Vec::<ComponentId>::new()) });
@@ -148,6 +172,7 @@ fn solve(
     kind: BooleanKind,
     shared: bool,
     tolerance: f64,
+    watch: &Watch,
 ) -> Result<(Solved, bool), Failure> {
     let engines: &[Engine] =
         if shared { &[Engine::Fast, Engine::FastMirrored, Engine::Exact] } else { &[Engine::Fast, Engine::Exact] };
@@ -158,16 +183,19 @@ fn solve(
         if *engine == Engine::Exact && large && usable.is_some() {
             return usable.map(|s| (s, false)).ok_or(failed);
         }
-        match kernel::solve(&soups[0], &soups[1], kind, *engine) {
+        watch.check()?;
+        let limit = (*engine == Engine::Exact && usable.is_some()).then_some(EXACT_TIME);
+        match kernel::solve(&soups[0], &soups[1], kind, *engine, limit, watch) {
             // Seen about once in ten thousand tries with needle-thin faces.
-            Ok(s) if !rebuild::is_faithful(sides, soups, &s.soup, tolerance) => {}
+            Ok(s) if !rebuild::is_faithful(sides, soups, &s.soup, tolerance, watch)? => {}
             Ok(mut s) => {
-                if !shared || shared::give_back(&soups[0], sides[1].first_tag, &mut s.soup, tolerance) {
+                if !shared || shared::give_back(&soups[0], sides[1].first_tag, &mut s.soup, tolerance, watch)? {
                     return Ok((s, true));
                 }
                 usable = Some(s);
             }
             Err(f @ Failure::Broken(_)) => failed = f,
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
             Err(f) => return usable.map(|s| (s, true)).ok_or(f),
         }
     }
@@ -204,6 +232,7 @@ fn soup(side: &Side<'_>, positions: Vec<DVec3>, turned: &HashSet<u32>) -> Soup {
 
 fn explain(f: &Failure) -> OpError {
     let message = match f {
+        Failure::Cancelled => return OpError::Cancelled,
         Failure::NotClosed(0) => "The first mesh is not closed".to_owned(),
         Failure::NotClosed(_) => "The second mesh is not closed".to_owned(),
         Failure::TooSlow => "This takes too long: the meshes are too dense or cross themselves too often".to_owned(),
@@ -239,4 +268,49 @@ fn remarks(solved: &Solved, turned: [bool; 2], out: &BooleanOutput, a: &PolyMesh
         }
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Primitive;
+
+    #[test]
+    fn it_can_be_cancelled_at_every_check() {
+        let cube =
+            Primitive::Box { width: 1.0, height: 1.0, depth: 1.0, sub_width: 2, sub_height: 1, sub_depth: 1 }.build().unwrap();
+        let pin = Primitive::Cylinder { radius: 0.2, height: 1.0, segments: 7, sub_height: 1, cap_rings: 1 }.build().unwrap();
+        // The pin ends flush with the cube, which takes more than one engine. Turned over it is inside out as well.
+        let mut inside_out = pin.clone();
+        inside_out.transform(&DAffine3::from_scale(DVec3::new(-1.0, 1.0, 1.0)));
+        let turn = DAffine3::from_rotation_y(0.3);
+        for (kind, b) in [(BooleanKind::Union, &pin), (BooleanKind::Difference, &inside_out), (BooleanKind::Intersection, &pin)] {
+            let whole = Watch::default();
+            let out = boolean_watched(&cube, b, &turn, kind, &whole).unwrap();
+            let plain = boolean(&cube, b, &turn, kind).unwrap();
+            assert!(out.mesh == plain.mesh && out.maps == plain.maps && whole.progress() == 1.0);
+            assert!(whole.checks() > 30, "{}", whole.checks());
+            for n in 1..=whole.checks() {
+                let r = boolean_watched(&cube, b, &turn, kind, &Watch::that_cancels_at(n));
+                assert!(matches!(r, Err(OpError::Cancelled)), "{kind:?}, check {n} of {}", whole.checks());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancel_from_outside_ends_a_long_one() {
+        let ball = Primitive::Sphere { radius: 1.0, segments: 160, rings: 100 }.build().unwrap();
+        let watch = Watch::default();
+        let by = DAffine3::from_translation(DVec3::new(0.4, 0.3, 0.2));
+        let r = std::thread::scope(|s| {
+            let work = s.spawn(|| boolean_watched(&ball, &ball, &by, BooleanKind::Union, &watch));
+            // As soon as it is in the kernel.
+            while watch.progress() < 0.25 {
+                std::thread::yield_now();
+            }
+            watch.cancel();
+            work.join().unwrap()
+        });
+        assert!(matches!(r, Err(OpError::Cancelled)));
+    }
 }

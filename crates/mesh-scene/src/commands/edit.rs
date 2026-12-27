@@ -16,6 +16,13 @@ pub(crate) const COMMANDS: &[DocCommand] = &[
         spec: doc("edit.repeat_last", "Repeat Last", "Run the last command again on the current selection"),
         action: Action::Engine(|e, _| e.repeat_last()),
     },
+    DocCommand {
+        spec: doc("edit.cancel_work", "Cancel Work", "Stop what is being computed; the scene stays as it is"),
+        action: Action::Engine(|e, _| match e.cancel_work() {
+            Some(text) => Ok(CommandOutcome::unchanged(text)),
+            None => Err(CommandError::Failed(crate::engine::NO_WORK.into())),
+        }),
+    },
     edit(doc("edit.delete", "Delete", "Delete the selected objects or components").needs(Needs::Any).repeatable(), delete),
     edit(
         doc("edit.rename", "Rename", "Rename the active object; the name is numbered when it is taken")

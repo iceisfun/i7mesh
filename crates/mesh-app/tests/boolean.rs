@@ -226,3 +226,146 @@ fn an_open_mesh_is_refused_by_name() {
     app.click("options.mesh.boolean_difference.close");
     assert_eq!(app.content(), before);
 }
+
+/// Two spheres whose union takes a moment.
+fn dense() -> App {
+    let mut app = App::new();
+    for (name, x) in [("A", "0 mm"), ("B", "4 mm")] {
+        let size = json!({"name": name, "radius": "1 cm", "segments": 200, "rings": 120, "position": [x, "3 mm", "2 mm"]});
+        app.run("create.sphere", size);
+    }
+    app.run("select.set", json!({"items": {"nodes": ["A", "B"]}}));
+    app
+}
+#[track_caller]
+fn begin(app: &mut App) {
+    let r = app.ok("command.run", json!({"command": "mesh.boolean_union", "wait": false}));
+    assert_eq!((&r["pending"], &r["changed"]), (&json!(true), &json!(false)), "{r}");
+}
+
+#[test]
+fn what_is_being_computed_is_shown_and_can_be_stopped() {
+    let mut app = dense();
+    let steps = app.history().undo.len();
+    let stops: [fn(&mut App); 4] = [
+        |app| app.click("status.work.cancel"),
+        |app| app.key("Escape", &[]),
+        |app| app.key("Z", &["ctrl"]),
+        |app| app.clicks(&["menu.edit", "item.edit.cancel_work"]),
+    ];
+    for (i, stop) in stops.into_iter().enumerate() {
+        app.0.shell_mut().engine_mut().hold_work(i > 0);
+        begin(&mut app);
+        let work = app.ui().work.unwrap();
+        assert_eq!((work.label.as_str(), work.step, work.of), ("Union", 1, 1));
+        assert!(app.widget("status.work").label.starts_with("Union, "));
+        if i == 0 {
+            picture(&mut app, "boolean-working");
+        }
+        stop(&mut app);
+        let ui = app.ui();
+        assert_eq!((ui.work, ui.status.message.as_str()), (None, "Cancelled Union"), "{i}");
+        assert!(app.find("status.work").is_none());
+        assert_eq!((app.scene().nodes.len(), app.history().undo.len()), (2, steps));
+    }
+    app.0.shell_mut().engine_mut().hold_work(false);
+    // One that nobody waited for is there at a later request.
+    begin(&mut app);
+    app.0.shell_mut().engine_mut().finish(None);
+    assert_eq!((app.scene().nodes.len(), app.history().undo.len()), (1, steps + 1));
+}
+
+#[test]
+fn an_option_box_does_not_wait_for_its_preview() {
+    let mut app = dense();
+    let hold = |app: &mut App, on: bool| app.0.shell_mut().engine_mut().hold_work(on);
+    let of = |name: &str| format!("options.mesh.boolean_union.{name}");
+    let open = |app: &mut App| {
+        app.ok("command.run", json!({"command": "window.options", "params": {"command": "mesh.boolean_union"}, "wait": false}));
+    };
+    hold(&mut app, true);
+    open(&mut app);
+    assert_eq!(app.widget(&of("working")).label, "Working...");
+    picture(&mut app, "boolean-option-box-working");
+    // Escape first stops the preview, then closes the box.
+    app.key("Escape", &[]);
+    assert_eq!(app.widget(&of("working")).label, "The preview was cancelled; a change starts it again");
+    app.key("Escape", &[]);
+    assert!(app.ui().windows.is_empty() && app.scene().nodes.len() == 2);
+    // The values can be changed meanwhile, and the last ones count.
+    open(&mut app);
+    app.click(&of("field.keep"));
+    assert!(app.ui().work.is_some());
+    hold(&mut app, false);
+    app.ok("ui.step", json!({}));
+    let steps = app.history().undo.len();
+    app.click(&of("create"));
+    app.0.shell_mut().engine_mut().finish(None);
+    assert_eq!((app.scene().nodes.len(), app.history().undo.len()), (2, steps + 1), "it was kept");
+    assert!(app.ui().windows.is_empty());
+    app.key("Z", &["ctrl"]);
+    // Everything waits for the preview when the client asks for it.
+    app.clicks(&["menu.mesh", "menu.boolean", "option.mesh.boolean_union"]);
+    assert!(app.ui().work.is_none() && app.find(&of("working")).is_none());
+}
+
+#[test]
+fn a_second_click_on_a_button_stops_what_the_first_began() {
+    let mut app = dense();
+    let steps = app.history().undo.len();
+    let tabs: Vec<mesh_control::WidgetDto> = app.get("ui.widgets", json!({"prefix": "shelf.tab."}));
+    app.click(&tabs.into_iter().find(|t| t.label == "Precision").unwrap().id);
+    let all: Vec<mesh_control::WidgetDto> = app.get("ui.widgets", json!({"prefix": "shelf."}));
+    let union = all.into_iter().find(|w| w.label == "Union").unwrap().id;
+    app.pointer(json!({"action": "double_click", "at": {"widget": union}}));
+    // It opens the options in its place.
+    assert_eq!((app.history().undo.len(), app.ui().work), (steps, None));
+    assert_eq!(app.ui().windows, ["options.mesh.boolean_union"]);
+    app.click("options.mesh.boolean_union.close");
+    assert_eq!(app.scene().nodes.len(), 2);
+    app.click(&union);
+    assert_eq!((app.scene().nodes.len(), app.history().undo.len()), (1, steps + 1));
+}
+
+/// The answer to a request belongs to the finished result, also when this fails after the command itself has ended.
+#[test]
+fn live_booleans_over_the_protocol() {
+    let mut app = dense();
+    let names: Vec<String> = app.scene().nodes.iter().map(|n| n.name.clone()).collect();
+    let both = json!({"nodes": names});
+    let live = json!({"command": "mesh.boolean_difference", "params": {"live": true}, "targets": both});
+    app.ok("command.run", live);
+    let nodes = app.scene().nodes;
+    let of = nodes[0].boolean.clone().unwrap();
+    assert_eq!((of.state.as_str(), of.cutters.len(), of.cutters[0].kind.as_str()), ("current", 1, "difference"));
+    assert_eq!((&of.cutters[0].node, &nodes[1].cuts), (&nodes[1].id, &vec![nodes[0].id.clone()]));
+    assert!(nodes[1].boolean.is_none() && nodes[0].cuts.is_empty());
+    let before = volume(&app.mesh(&names[0]));
+
+    let mut run = |command: &str, params: Value, wait: bool| {
+        app.ok("command.run", json!({"command": command, "params": params, "targets": {"nodes": [names[1]]}, "wait": wait}))
+    };
+    let kind = run("mesh.boolean_kind", json!({"kind": "intersection"}), true);
+    assert!(kind.get("notes").is_none(), "{kind}");
+    let far = run("transform.set", json!({"translate": [5, 0, 0]}), true);
+    let said = far["notes"][0]["message"].as_str().unwrap();
+    assert!(said.starts_with(&format!("'{}' shows its last result: Nothing would be left", names[0])), "{far}");
+    let ui = app.ui();
+    assert!(ui.status.message.contains("shows its last result") && ui.status.level == "warning", "{:?}", ui.status);
+    let of = app.scene().nodes[0].boolean.clone().unwrap();
+    assert!(of.state == "failed" && of.reason.unwrap().starts_with("Nothing would be left"));
+
+    // Without waiting it is `working`, and says what it is.
+    app.0.shell_mut().engine_mut().hold_work(true);
+    let near =
+        json!({"command": "transform.set", "params": {"translate": [0, 0, 0]}, "targets": {"nodes": [names[1]]}, "wait": false});
+    app.ok("command.run", near);
+    assert_eq!(app.scene().nodes[0].boolean.clone().unwrap().state, "working");
+    assert_eq!(app.ui().work.unwrap().label, format!("Boolean of {}", names[0]));
+    app.0.shell_mut().engine_mut().hold_work(false);
+    app.run("edit.undo", json!({}));
+    app.run("edit.undo", json!({}));
+    app.run("edit.undo", json!({}));
+    assert_eq!(app.scene().nodes[0].boolean.clone().unwrap().state, "current");
+    assert!((volume(&app.mesh(&names[0])) - before).abs() < 1e-6);
+}

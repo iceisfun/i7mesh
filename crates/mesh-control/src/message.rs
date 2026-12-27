@@ -10,7 +10,7 @@ pub enum Method {
     #[serde(rename = "hello")]
     Hello(Empty),
     /// Runs a command to completion, exactly like a menu item. → command outcome:
-    /// `{message, changed, created?, notes?, data?}`
+    /// `{message, changed, created?, notes?, data?}`, and `pending: true` for one that goes on without `wait`.
     #[serde(rename = "command.run")]
     CommandRun(CommandParams),
     /// → `[`[`crate::CommandDto`]`]`
@@ -76,7 +76,7 @@ pub enum Method {
 pub struct Empty {}
 
 /// Same shape as `mesh_scene::CommandCall`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandParams {
     pub command: String,
@@ -85,6 +85,20 @@ pub struct CommandParams {
     /// `{nodes, vertices?, edges?, faces?}`; the current selection when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Value>,
+    /// Answer when the result is there. Without it a command that takes long is answered at once, and `work` in
+    /// `ui.state` says when it is done; Escape or `edit.cancel_work` stops it.
+    #[serde(default = "yes")]
+    pub wait: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for CommandParams {
+    fn default() -> Self {
+        CommandParams { command: String::new(), params: Map::new(), targets: None, wait: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -347,7 +361,7 @@ pub fn read_line(input: &mut impl std::io::BufRead) -> std::io::Result<Option<Re
 pub struct ControlError {
     /// `parse`, `unknown_method`, `bad_params`, `not_found`, `not_visible`, `unsupported`,
     /// `internal`, or a command error: `unknown_command`, `unavailable`, `bad_parameter`,
-    /// `needs_selection`, `busy`, `scene`, `operation`, `io`, `failed`.
+    /// `needs_selection`, `busy`, `scene`, `operation`, `io`, `too_much`, `cancelled`, `failed`.
     pub code: String,
     pub message: String,
 }

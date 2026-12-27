@@ -3,6 +3,7 @@
 
 use super::kernel::{Solved, Soup};
 use super::{BooleanOutput, partition};
+use crate::watch::{Cancelled, Watch};
 use crate::work::{Flat, Groups, Stop, became, stops, uv_at};
 use crate::{IdMap, OpError};
 use mesh_core::{ComponentId, DVec2, DVec3, EdgeId, FaceId, VertexId};
@@ -27,9 +28,10 @@ pub(super) struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    pub fn new(mesh: &'a PolyMesh, first_tag: u32) -> Self {
+    pub fn new(mesh: &'a PolyMesh, first_tag: u32, watch: &Watch) -> Result<Self, Cancelled> {
         let mut facets = Vec::new();
         for (face, f) in mesh.faces().iter().enumerate() {
+            watch.every(face)?;
             let mut triangles = triangulate_face(mesh, f);
             if triangles.len() == 1 || is_flat(mesh, f) {
                 if let Some(flat) = Flat::of(mesh, f).filter(|_| triangles.len() > 1) {
@@ -40,7 +42,7 @@ impl<'a> Side<'a> {
                 facets.extend(triangles.into_iter().map(|t| Facet { face, triangles: vec![t], whole: false }));
             }
         }
-        Side { mesh, facets, first_tag }
+        Ok(Side { mesh, facets, first_tag })
     }
 }
 
@@ -54,14 +56,18 @@ fn is_flat(mesh: &PolyMesh, face: &Face) -> bool {
 /// Which source face a polygon lies in: operand and index of the face.
 type Origin = (usize, usize);
 
+/// What is left of every source face: outlines of vertices of the result.
+type Polygons = BTreeMap<Origin, Vec<Vec<usize>>>;
+
 pub(super) fn rebuild(
     sides: [&Side<'_>; 2],
     input: &[Soup; 2],
     solved: &Solved,
     tolerance: f64,
     place: impl Fn(DVec3) -> DVec3,
+    watch: &Watch,
 ) -> Result<BooleanOutput, OpError> {
-    let known = Known::new(sides, input, &solved.soup);
+    let known = Known::new(sides, input, &solved.soup, watch)?;
     let position: Vec<DVec3> = (solved.soup.positions.iter().zip(&known.source))
         .map(|(p, s)| match s {
             Some((side, v)) => sides[*side].mesh.vertices()[*v].position,
@@ -70,9 +76,15 @@ pub(super) fn rebuild(
         .collect();
     // Polygons as they should be; plain triangles if that went wrong somewhere, which are never wrong.
     for plain in [false, true] {
-        let polygons = polygons(sides, &solved.soup, &known, &position, tolerance, plain);
-        let Some(polygons) = polygons else { continue };
-        let Ok(out) = assemble(sides, &known, &position, polygons, tolerance) else { continue };
+        watch.reach(0.7)?;
+        let Some(polygons) = polygons(sides, &solved.soup, &known, &position, tolerance, plain, watch)? else { continue };
+        watch.reach(0.8)?;
+        let out = match assemble(sides, &known, &position, polygons, tolerance, watch) {
+            Ok(out) => out,
+            Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+            Err(_) => continue,
+        };
+        watch.reach(0.95)?;
         let s = out.mesh.stats();
         let slack = 1e-7 * solved.volume.abs() + 10.0 * tolerance * s.area;
         if (s.signed_volume - solved.volume).abs() <= slack && (s.closed || plain && s.border_edges == 0) {
@@ -84,11 +96,18 @@ pub(super) fn rebuild(
 
 /// Whether every triangle lies in the plane of the facet that it is said to come from. A result that passes
 /// has only surface of the operands.
-pub(super) fn is_faithful(sides: [&Side<'_>; 2], input: &[Soup; 2], out: &Soup, tolerance: f64) -> bool {
+pub(super) fn is_faithful(
+    sides: [&Side<'_>; 2],
+    input: &[Soup; 2],
+    out: &Soup,
+    tolerance: f64,
+    watch: &Watch,
+) -> Result<bool, Cancelled> {
     // The largest triangle of a facet gives its plane, the others how far it may be off.
     let mut planes: HashMap<u32, (DVec3, DVec3, f64)> = HashMap::new();
     let all = || input.iter().flat_map(|s| s.triangles.iter().zip(&s.tags).map(|(t, tag)| (t.map(|v| s.positions[v]), *tag)));
-    for (p, tag) in all() {
+    for (i, (p, tag)) in all().enumerate() {
+        watch.every(i)?;
         let n = area2(p);
         let plane = planes.entry(tag).or_insert((p[0], n, 0.0));
         if n.length() > plane.1.length() {
@@ -97,16 +116,22 @@ pub(super) fn is_faithful(sides: [&Side<'_>; 2], input: &[Soup; 2], out: &Soup, 
     }
     planes.values_mut().for_each(|p| p.1 = p.1.normalize_or_zero());
     let off = |(o, n, _): &(DVec3, DVec3, f64), p: [DVec3; 3]| p.map(|p| (p - *o).dot(*n).abs()).into_iter().fold(0.0, f64::max);
-    for (p, tag) in all() {
+    for (i, (p, tag)) in all().enumerate() {
+        watch.every(i)?;
         if let Some(plane) = planes.get_mut(&tag) {
             plane.2 = off(plane, p).max(plane.2);
         }
     }
     let last = sides[1].first_tag + sides[1].facets.len() as u32;
-    (out.triangles.iter().zip(&out.tags)).all(|(t, tag)| {
-        *tag < last
-            && planes.get(tag).is_some_and(|plane| off(plane, t.map(|v| out.positions[v])) <= 2.0 * plane.2 + 10.0 * tolerance)
-    })
+    let fits =
+        |plane: &(DVec3, DVec3, f64), t: &[usize; 3]| off(plane, t.map(|v| out.positions[v])) <= 2.0 * plane.2 + 10.0 * tolerance;
+    for (i, (t, tag)) in out.triangles.iter().zip(&out.tags).enumerate() {
+        watch.every(i)?;
+        if *tag >= last || !planes.get(tag).is_some_and(|plane| fits(plane, t)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The source vertices that the vertices of the result are.
@@ -115,22 +140,25 @@ struct Known {
 }
 
 impl Known {
-    fn new(sides: [&Side<'_>; 2], input: &[Soup; 2], out: &Soup) -> Self {
+    fn new(sides: [&Side<'_>; 2], input: &[Soup; 2], out: &Soup, watch: &Watch) -> Result<Self, Cancelled> {
         let key = |p: DVec3| (p + DVec3::ZERO).to_array().map(f64::to_bits);
         let mut at: HashMap<[u64; 3], Vec<(usize, usize)>> = HashMap::new();
         for (side, s) in input.iter().enumerate() {
             for (i, p) in s.positions.iter().enumerate() {
+                watch.every(i)?;
                 at.entry(key(*p)).or_default().push((side, i));
             }
         }
         // Where several vertices share a place, those go together that have a face in common.
         let mut faces: Vec<BTreeSet<Origin>> = vec![BTreeSet::new(); out.positions.len()];
-        for (t, tag) in out.triangles.iter().zip(&out.tags) {
+        for (i, (t, tag)) in out.triangles.iter().zip(&out.tags).enumerate() {
+            watch.every(i)?;
             let o = origin(sides, *tag);
             t.iter().for_each(|v| faces[*v].extend([o]));
         }
         let index = sides.map(|s| s.mesh.faces().iter().enumerate().map(|(i, f)| (f.id, i)).collect::<HashMap<FaceId, usize>>());
         let adjacency = sides.map(|s| s.mesh.adjacency());
+        watch.check()?;
         let touches = |(side, v): (usize, usize), out: usize| {
             let id = sides[side].mesh.vertices()[v].id;
             adjacency[side].vertex_faces(id).iter().any(|f| faces[out].contains(&(side, index[side][f])))
@@ -138,13 +166,14 @@ impl Known {
         let mut source = vec![None; out.positions.len()];
         for strict in [true, false] {
             for (i, p) in out.positions.iter().enumerate().filter(|(i, _)| !faces[*i].is_empty()) {
+                watch.every(i)?;
                 let Some(list) = at.get_mut(&key(*p)).filter(|_| source[i].is_none()) else { continue };
                 if let Some(k) = list.iter().position(|s| !strict || touches(*s, i)) {
                     source[i] = Some(list.remove(k));
                 }
             }
         }
-        Known { source }
+        Ok(Known { source })
     }
 }
 
@@ -166,13 +195,14 @@ fn polygons(
     position: &[DVec3],
     tolerance: f64,
     plain: bool,
-) -> Option<BTreeMap<Origin, Vec<Vec<usize>>>> {
-    let mut made: BTreeMap<Origin, Vec<Vec<usize>>> = BTreeMap::new();
+    watch: &Watch,
+) -> Result<Option<Polygons>, Cancelled> {
+    let mut made: Polygons = BTreeMap::new();
     if plain {
         for (t, tag) in out.triangles.iter().zip(&out.tags) {
             made.entry(origin(sides, *tag)).or_default().push(t.to_vec());
         }
-        return Some(made);
+        return Ok(Some(made));
     }
 
     // A face that is not flat becomes one again only when all of it is still there.
@@ -198,6 +228,7 @@ fn polygons(
     };
     let mut half: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (i, t) in out.triangles.iter().enumerate() {
+        watch.every(i)?;
         (0..3).for_each(|k| half.entry([t[k], t[(k + 1) % 3]]).or_default().push(i));
     }
     let across = |a: usize, b: usize| match (half.get(&[a, b])?.as_slice(), half.get(&[b, a])?.as_slice()) {
@@ -208,6 +239,7 @@ fn polygons(
     let inner = |t: usize, a: usize, b: usize| across(a, b).filter(|o| keys[*o] == keys[t]);
     let mut groups = Groups::new(out.triangles.len());
     for (i, t) in out.triangles.iter().enumerate() {
+        watch.every(i)?;
         for k in 0..3 {
             if let Some(o) = inner(i, t[k], t[(k + 1) % 3]) {
                 groups.join(i, o);
@@ -219,6 +251,7 @@ fn polygons(
     let mut regions: BTreeMap<usize, Vec<Vec<usize>>> = BTreeMap::new();
     let mut walked: HashSet<(usize, usize)> = HashSet::new();
     for (i, t) in out.triangles.iter().enumerate() {
+        watch.every(i)?;
         for k in 0..3 {
             if inner(i, t[k], t[(k + 1) % 3]).is_some() {
                 continue;
@@ -232,7 +265,8 @@ fn polygons(
                     let (a, b) = (out.triangles[tri][c], out.triangles[tri][(c + 1) % 3]);
                     let Some(o) = inner(tri, a, b) else { break };
                     tri = o;
-                    c = out.triangles[o].iter().position(|v| *v == a)?;
+                    let Some(at) = out.triangles[o].iter().position(|v| *v == a) else { return Ok(None) };
+                    c = at;
                 }
             }
             if !outline.is_empty() {
@@ -242,6 +276,7 @@ fn polygons(
     }
 
     zip(&mut regions, position, known, tolerance);
+    watch.check()?;
 
     // Vertices that only the triangles needed: two outlines pass straight through.
     let mut leaves: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -265,6 +300,7 @@ fn polygons(
     };
     let mut gone: HashSet<usize> = HashSet::new();
     for v in 0..position.len() {
+        watch.every(v)?;
         let Some([a, b]) = leaves.get(&v).and_then(|l| <[usize; 2]>::try_from(l.as_slice()).ok()) else { continue };
         let mut back = before.get(&v).cloned().unwrap_or_default();
         back.sort_unstable();
@@ -292,7 +328,8 @@ fn polygons(
         }
     }
 
-    for (first, mut loops) in regions {
+    for (i, (first, mut loops)) in regions.into_iter().enumerate() {
+        watch.every(i)?;
         loops.iter_mut().for_each(|l| l.retain(|v| !gone.contains(v)));
         let list = made.entry(keys[first].0).or_default();
         let mut seen = HashSet::new();
@@ -303,13 +340,15 @@ fn polygons(
         let normal: DVec3 = (loops.iter())
             .map(|l| (1..l.len() - 1).map(|i| area2([l[0], l[i], l[i + 1]].map(|v| position[v]))).sum::<DVec3>())
             .sum();
-        let flat = Flat::new(position[loops[0][0]], normal.try_normalize()?);
+        let Some(normal) = normal.try_normalize() else { return Ok(None) };
+        let flat = Flat::new(position[loops[0][0]], normal);
         let turn = |l: &Vec<usize>| partition::loop_area(&l.iter().map(|v| flat.at(position[*v])).collect::<Vec<DVec2>>());
         loops.sort_by(|a, b| turn(b).total_cmp(&turn(a)));
-        list.extend(partition::split(&loops, |v| flat.at(position[v]), tolerance)?);
+        let Some(pieces) = partition::split(&loops, |v| flat.at(position[v]), tolerance) else { return Ok(None) };
+        list.extend(pieces);
     }
-    dissolve_slivers(&mut made, position, tolerance);
-    Some(made)
+    dissolve_slivers(&mut made, position, tolerance, watch)?;
+    Ok(Some(made))
 }
 
 /// Closes folds. Where parts of the result touch along an edge, the kernel may join them by a flap without
@@ -354,7 +393,7 @@ fn zip(regions: &mut BTreeMap<usize, Vec<Vec<usize>>>, position: &[DVec3], known
 /// Dissolves polygons without area. Their corners lie on one line, along the side of another polygon.
 /// That one takes the corners in, and where it had one of them already, touching itself there, it falls
 /// into two.
-fn dissolve_slivers(made: &mut BTreeMap<Origin, Vec<Vec<usize>>>, position: &[DVec3], tolerance: f64) {
+fn dissolve_slivers(made: &mut Polygons, position: &[DVec3], tolerance: f64, watch: &Watch) -> Result<(), Cancelled> {
     let distance = |a: usize, b: usize| position[a].distance(position[b]);
     // The index of the longest side, if all other corners lie on it, one after the other.
     let flat = |l: &[usize]| -> Option<usize> {
@@ -375,6 +414,7 @@ fn dissolve_slivers(made: &mut BTreeMap<Origin, Vec<Vec<usize>>>, position: &[DV
         std::mem::take(made).into_iter().flat_map(|(o, list)| list.into_iter().map(move |l| (o, l))).collect();
     let mut todo: Vec<usize> = (0..all.len()).filter(|i| flat(&all[*i].1).is_some()).collect();
     while let Some(i) = todo.pop() {
+        watch.check()?;
         let l = all[i].1.clone();
         let Some(k) = flat(&l).filter(|_| l.len() >= 3) else { continue };
         let n = l.len();
@@ -413,6 +453,7 @@ fn dissolve_slivers(made: &mut BTreeMap<Origin, Vec<Vec<usize>>>, position: &[DV
     for (o, l) in all.into_iter().filter(|(_, l)| !l.is_empty()) {
         made.entry(o).or_default().push(l);
     }
+    Ok(())
 }
 
 /// The outline turned so that it begins at the first of these vertices that it has, or at its lowest
@@ -431,8 +472,9 @@ fn assemble(
     sides: [&Side<'_>; 2],
     known: &Known,
     position: &[DVec3],
-    mut polygons: BTreeMap<Origin, Vec<Vec<usize>>>,
+    mut polygons: Polygons,
     tolerance: f64,
+    watch: &Watch,
 ) -> Result<BooleanOutput, OpError> {
     let old = sides[0].mesh;
     let mut out = old.clone();
@@ -444,7 +486,8 @@ fn assemble(
     // The source face of every new or changed face, and the source edges that new edges lie on.
     let mut from: HashMap<FaceId, Origin> = HashMap::new();
     let mut lies_on: HashMap<EdgeId, BTreeSet<(usize, EdgeId)>> = HashMap::new();
-    for (&(side, f), list) in &mut polygons {
+    for (i, (&(side, f), list)) in polygons.iter_mut().enumerate() {
+        watch.every(i)?;
         let mesh = sides[side].mesh;
         let face = &mesh.faces()[f];
         let ring = stops(face);
@@ -521,6 +564,8 @@ fn assemble(
     }
     out.remove_unused(|_| true);
 
+    watch.reach(0.87)?;
+
     // Vertices of the second mesh; those of the first are where they were or gone.
     let mut at: HashMap<[u64; 3], VertexId> = HashMap::new();
     for (v, id) in ids.iter().enumerate().filter_map(|(v, id)| Some((v, (*id)?))) {
@@ -538,8 +583,10 @@ fn assemble(
 
     // Edges: a piece of an old one is as hard as that was, a new crease is hard when it is sharp.
     let adj = out.adjacency();
+    watch.check()?;
     let mut hard = Vec::new();
-    for e in out.edges() {
+    for (i, e) in out.edges().iter().enumerate() {
+        watch.every(i)?;
         let uses: Vec<FaceId> = adj.edge_uses(e.id).iter().map(|u| u.face).collect();
         let origins: Vec<Origin> = uses.iter().filter_map(|f| from.get(f).copied()).collect();
         let sources = lies_on.get(&e.id);

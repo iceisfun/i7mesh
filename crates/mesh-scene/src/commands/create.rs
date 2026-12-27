@@ -1,11 +1,11 @@
 use super::{AXES, DocCommand, doc, edit};
+use crate::live::same_rings;
 use crate::{
     CommandError, CommandOutcome, CommandSpec, DocState, Node, ParamKind, ParamSpec, Params, Payload, Selection, SelectionItem,
     Shape,
 };
 use mesh_core::{LengthUnit, NodeId, Support, Transform, ValueEdit};
 use mesh_ops::{Op, PrimitiveKind, PrimitiveSource, support};
-use mesh_topology::PolyMesh;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -237,7 +237,7 @@ fn relative(spec: &ParamSpec, text: &str, old: f64, unit: LengthUnit) -> Option<
 fn set_param(s: &mut DocState, p: &Params) -> Result<CommandOutcome, CommandError> {
     let node = s.selection.active_object().ok_or_else(|| CommandError::NeedsSelection("Select an object".into()))?;
     let name = s.doc.require_unlocked(node)?.name.clone();
-    let source = s.doc.shape_of(node).and_then(|x| x.source);
+    let source = s.doc.shape_of(node).and_then(Shape::inputs);
     let source = source.ok_or_else(|| CommandError::Failed(format!("{name} has no creation inputs (its mesh was edited)")))?;
     let kind = source.primitive.kind();
     let word = serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
@@ -263,13 +263,14 @@ fn set_param(s: &mut DocState, p: &Params) -> Result<CommandOutcome, CommandErro
     fields.insert(param.to_owned(), value);
     let source = source_from(kind, &fields)?;
     let mesh = source.build().map_err(|e| CommandError::from(e).in_words(COMMANDS.iter().flat_map(|c| c.spec.params)))?;
-    if s.doc.shape_of(node).and_then(|x| x.source) == Some(source) {
+    if s.doc.shape_of(node).and_then(Shape::inputs) == Some(source) {
         return Ok(CommandOutcome::unchanged(format!("{} stays the same", spec.label)));
     }
     let shape = super::open_shape(&mut s.doc, node)?;
     let mut out = CommandOutcome::message(format!("Set {} of {name}", spec.label.to_lowercase()));
-    let rings = |m: &PolyMesh| m.faces().iter().map(|f| f.vertices().collect::<Vec<_>>()).collect::<Vec<_>>();
-    if s.doc.shape(shape).is_some_and(|x| rings(&x.mesh) != rings(&mesh)) {
+    // Of a live boolean this is the mesh before the cuts.
+    let old = |x: &Shape| x.live.as_ref().map_or_else(|| x.mesh.clone(), |l| l.base.clone());
+    if s.doc.shape(shape).is_some_and(|x| !same_rings(&old(x), &mesh)) {
         // The same id now means another face. Forgetting a pick is better than moving it unnoticed.
         let users: HashSet<NodeId> = s.doc.users_of(shape).map(|n| n.id).collect();
         let before = s.doc.sets.clone();
@@ -281,6 +282,6 @@ fn set_param(s: &mut DocState, p: &Params) -> Result<CommandOutcome, CommandErro
             out.notes.push(mesh_ops::Diagnostic::warning(what, Vec::new()));
         }
     }
-    s.doc.set_mesh(shape, mesh, Some(source))?;
+    s.doc.set_base(shape, mesh, Some(source))?;
     Ok(out)
 }

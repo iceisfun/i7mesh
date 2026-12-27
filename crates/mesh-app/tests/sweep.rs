@@ -37,13 +37,18 @@ fn arguments(c: &CommandDto) -> Option<Map<String, Value>> {
     c.params.iter().filter(wanted).map(|p| Some((p.name.clone(), example(&c.id, p)?))).collect()
 }
 
-/// Two boxes, one of them moved and turned, with this selected.
+/// Two boxes, one of them moved and turned, with this selected. In a `live` state the second cuts the first.
 fn prepare(app: &mut App, state: &str) {
+    let (live, state) = state.strip_prefix("live ").map_or((false, state), |s| (true, s));
     app.run("file.new", json!({"discard": true}));
     app.run("create.box", json!({"sub_width": 2, "sub_height": 2, "sub_depth": 2}));
     app.run("create.box", json!({"position": [0.05, 0.01, 0], "sub_width": 2}));
     app.run("transform.rotate", json!({"axis": [0, 1, 0], "angle": 30}));
     let boxes = json!(["Box1", "Box2"]);
+    if live {
+        app.run("transform.set", json!({"translate": [0.01, 0.01, 0]}));
+        live_boolean(app);
+    }
     match state {
         "nothing" => drop(app.run("select.clear", json!({}))),
         "one object" => {}
@@ -86,6 +91,25 @@ fn lead_in(app: &mut App, command: &str) {
             app.ok("command.run", json!({"command": "transform.set", "params": params, "targets": {"nodes": ["Box2"]}}));
             return;
         }
+        "mesh.boolean_kind" | "mesh.boolean_release" | "mesh.boolean_bake" | "select.cut_faces" | "select.boolean_partner" => {
+            return live_boolean(app);
+        }
+        "mesh.boolean_update" => {
+            live_boolean(app);
+            app.0.shell_mut().engine_mut().hold_work(true);
+            let params = json!({"translate": [0.02, 0.01, 0]});
+            let call = json!({"command": "transform.set", "params": params, "targets": {"nodes": ["Box2"]}, "wait": false});
+            let _ = app.call("command.run", call);
+            app.run("edit.cancel_work", json!({}));
+            app.0.shell_mut().engine_mut().hold_work(false);
+            return;
+        }
+        "edit.cancel_work" => {
+            app.0.shell_mut().engine_mut().hold_work(true);
+            let call = json!({"command": "mesh.boolean_union", "targets": {"nodes": ["Box1", "Box2"]}, "wait": false});
+            let _ = app.call("command.run", call);
+            return;
+        }
         "select.rim" => {
             // A plain box has none.
             app.run("create.cylinder", json!({"name": "Round"}));
@@ -98,6 +122,12 @@ fn lead_in(app: &mut App, command: &str) {
         _ => return,
     };
     let _ = app.call("command.run", json!({"command": first, "params": params}));
+}
+
+/// Box2 cuts Box1, and is selected if anything is.
+fn live_boolean(app: &mut App) {
+    let call = json!({"command": "mesh.boolean_difference", "params": {"live": true}, "targets": {"nodes": ["Box1", "Box2"]}});
+    app.ok("command.run", call);
 }
 
 /// Selects edges of one face of Box1 that do not touch. Open ones: that face is gone.
@@ -158,6 +188,7 @@ fn sweep(all: &[CommandDto], state: &str) -> (BTreeSet<String>, BTreeMap<String,
                 refused.insert(c.id.clone(), e.to_string());
             }
         }
+        app.0.shell_mut().engine_mut().hold_work(false);
         tidy(&mut app);
         let after = app.content();
         if after.1.iter().flat_map(|m| &m.vertices).any(|v| v.position.iter().any(|x| !x.is_finite())) {
@@ -168,6 +199,8 @@ fn sweep(all: &[CommandDto], state: &str) -> (BTreeSet<String>, BTreeMap<String,
         }
         match app.history().undo.len().checked_sub(steps) {
             Some(0) if after == before => {}
+            // The result that was called off before. It belongs to the step that made it necessary.
+            Some(0) if c.id == "mesh.boolean_update" => {}
             Some(0) => problem("changed the scene without an undo entry".into()),
             Some(1) => {
                 app.run("edit.undo", json!({}));
@@ -200,7 +233,18 @@ const NOT_ALONE: &[&str] = &[
 #[test]
 fn every_command_works_or_says_why_not_and_undo_restores_everything() {
     let all: Vec<CommandDto> = App::new().get("command.list", json!({}));
-    let states = ["nothing", "one object", "two objects", "vertex", "edge", "face"];
+    let states = [
+        "nothing",
+        "one object",
+        "two objects",
+        "vertex",
+        "edge",
+        "face",
+        "live one object",
+        "live two objects",
+        "live edge",
+        "live face",
+    ];
     let results: Vec<_> = std::thread::scope(|s| {
         let runs = states.map(|state| {
             let all = &all;

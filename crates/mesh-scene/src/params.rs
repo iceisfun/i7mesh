@@ -69,11 +69,13 @@ pub struct ParamSpec {
     /// Shown in the option box and remembered as a saved setting. Off for per-call values such as
     /// a drag delta.
     pub option: bool,
+    /// A bool parameter that makes this one mean nothing while it is on.
+    pub idle_with: Option<&'static str>,
 }
 
 impl ParamSpec {
     const fn new(name: &'static str, label: &'static str, kind: ParamKind, default: ParamDefault) -> Self {
-        ParamSpec { name, label, help: "", kind, default, min: None, max: None, option: true }
+        ParamSpec { name, label, help: "", kind, default, min: None, max: None, option: true, idle_with: None }
     }
     pub const fn length(name: &'static str, label: &'static str, metres: f64) -> Self {
         Self::new(name, label, ParamKind::Length, ParamDefault::Num(metres))
@@ -127,6 +129,10 @@ impl ParamSpec {
     }
     pub const fn optional(mut self) -> Self {
         self.default = ParamDefault::Optional;
+        self
+    }
+    pub const fn idle_with(mut self, other: &'static str) -> Self {
+        self.idle_with = Some(other);
         self
     }
     /// Not an option: a value that belongs to one call.

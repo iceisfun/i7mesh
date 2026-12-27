@@ -2,7 +2,7 @@ use crate::keymap::with_keys;
 use crate::widgets::Tag;
 use crate::{Shell, icons, theme};
 use egui::{Align2, Button, FontId, Rect, Response, Sense, StrokeKind, Ui, Vec2};
-use mesh_scene::{CommandCall, SelectMode};
+use mesh_scene::{CommandCall, JobId, SelectMode, WorkEvent};
 use serde_json::Value;
 
 impl Shell {
@@ -31,6 +31,8 @@ pub(crate) struct ButtonEdit {
     id: String,
     /// The state after it.
     revision: u64,
+    /// It is not done yet.
+    job: Option<JobId>,
     /// The time of the click.
     time: f64,
 }
@@ -88,7 +90,11 @@ pub(crate) fn command_button(
     let clicks = clicks(&r);
     if opens && clicks == 2 {
         let first = shell.button_edit.take().filter(|e| e.id == id && now - e.time <= shell.prefs.double_click_time);
-        if first.is_some_and(|e| e.revision == shell.engine().revision()) {
+        let last = |e: ButtonEdit| match e.job {
+            Some(_) => e.job == shell.engine().pending(),
+            None => e.revision == shell.engine().revision(),
+        };
+        if first.is_some_and(last) {
             shell.dispatch(&CommandCall::new("edit.undo")).ok();
         }
         shell.open_options_of(&call.command);
@@ -98,11 +104,13 @@ pub(crate) fn command_button(
         match reason {
             Some(why) => shell.warn(format!("{label}: {why}")),
             None => {
-                let before = shell.engine().committed().doc.clone();
+                let (before, waiting) = (shell.engine().committed().doc.clone(), shell.engine().pending());
                 shell.run_or_ask(call);
-                let edited = shell.engine().undo_restores(&before);
-                let revision = shell.engine().revision();
-                shell.button_edit = edited.then(|| ButtonEdit { id: id.to_owned(), revision, time: now });
+                let engine = shell.engine();
+                let job = engine.pending().filter(|j| waiting != Some(*j));
+                let edited = job.is_some() || engine.undo_restores(&before);
+                let revision = engine.revision();
+                shell.button_edit = edited.then(|| ButtonEdit { id: id.to_owned(), revision, job, time: now });
             }
         }
     }
@@ -132,6 +140,14 @@ fn has_page(command: &str) -> bool {
 }
 
 impl Shell {
+    /// What a button has started is done now.
+    pub(crate) fn job_ended(&mut self, e: &WorkEvent) {
+        let Some(edit) = self.button_edit.take_if(|b| b.job == Some(e.id)) else { return };
+        if e.result.as_ref().is_ok_and(|o| o.changed) {
+            self.button_edit = Some(ButtonEdit { job: None, revision: self.engine().revision(), ..edit });
+        }
+    }
+
     /// Where the settings of a button are: its option box, or a page of the preferences.
     pub(crate) fn open_options_of(&mut self, command: &str) {
         let page = match command {

@@ -4,16 +4,26 @@
 //! The first selected mesh survives with its name, place and pivot. The others are taken in and
 //! removed; what hung below them moves under the survivor and stays where it was.
 
-use super::{DocCommand, FACES, doc, edit, faces_of, note, objects};
+use super::{Action, ApplyFn, DocCommand, FACES, PlanFn, doc, edit, faces_of, live, note, objects};
+use crate::live::{retire, with_names};
 use crate::{
-    CommandError, CommandOutcome, DocState, Document, Needs, Node, ParamSpec, Params, Payload, Selection, SelectionItem, Shape,
+    CommandError, CommandOutcome, CommandSpec, DocState, Document, Inputs, Needs, Node, ParamSpec, Params, Payload, Problem,
+    Selection, SelectionItem, Shape, Solved, Step,
 };
 use mesh_core::{DAffine3, NodeId};
 use mesh_ops::{self as ops, BooleanKind, Op, support};
 use mesh_topology::PolyMesh;
 use std::sync::Arc;
 
-const KEEP: &[ParamSpec] = &[ParamSpec::bool("keep", "Keep the other objects", false)];
+const fn solve(spec: CommandSpec, plan: PlanFn, apply: ApplyFn) -> DocCommand {
+    DocCommand { spec, action: Action::Solve { plan, apply } }
+}
+
+const KEEP: &[ParamSpec] = &[
+    ParamSpec::bool("keep", "Keep the other objects", false).help("They always stay in a live boolean").idle_with("live"),
+    ParamSpec::bool("live", "Stay live", false)
+        .help("The others stay in the scene as see-through cutters; the result follows when one of them is changed"),
+];
 
 pub(super) const COMMANDS: &[DocCommand] = &[
     edit(
@@ -30,7 +40,7 @@ pub(super) const COMMANDS: &[DocCommand] = &[
             .support(|| support(Op::Separate)),
         |s, _| separate(s),
     ),
-    edit(
+    solve(
         doc(
             "mesh.boolean_union",
             "Union",
@@ -40,9 +50,10 @@ pub(super) const COMMANDS: &[DocCommand] = &[
         .params(KEEP)
         .repeatable()
         .support(|| support(Op::Boolean)),
-        |s, p| boolean(s, p, BooleanKind::Union, "Union"),
+        |s, p| plan(s, p, BooleanKind::Union),
+        |s, p, r| boolean(s, p, BooleanKind::Union, "Union", r),
     ),
-    edit(
+    solve(
         doc(
             "mesh.boolean_difference",
             "Difference",
@@ -52,9 +63,10 @@ pub(super) const COMMANDS: &[DocCommand] = &[
         .params(KEEP)
         .repeatable()
         .support(|| support(Op::Boolean)),
-        |s, p| boolean(s, p, BooleanKind::Difference, "Difference"),
+        |s, p| plan(s, p, BooleanKind::Difference),
+        |s, p, r| boolean(s, p, BooleanKind::Difference, "Difference", r),
     ),
-    edit(
+    solve(
         doc(
             "mesh.boolean_intersection",
             "Intersection",
@@ -64,7 +76,8 @@ pub(super) const COMMANDS: &[DocCommand] = &[
         .params(KEEP)
         .repeatable()
         .support(|| support(Op::Boolean)),
-        |s, p| boolean(s, p, BooleanKind::Intersection, "Intersection"),
+        |s, p| plan(s, p, BooleanKind::Intersection),
+        |s, p, r| boolean(s, p, BooleanKind::Intersection, "Intersection", r),
     ),
     edit(
         doc("edit_mesh.extract", "Extract", "Move the selected faces to an object of their own")
@@ -77,7 +90,7 @@ pub(super) const COMMANDS: &[DocCommand] = &[
 ];
 
 /// The selected meshes in picking order with the matrix that carries each into the first one. With `keep` only the
-/// first one is changed and the others may be locked.
+/// first one is changed and the others may be locked. All of them have to be up to date.
 fn operands(s: &DocState, keep: bool) -> Result<Vec<(NodeId, Arc<PolyMesh>, DAffine3)>, CommandError> {
     let mut out: Vec<(NodeId, Arc<PolyMesh>, DAffine3)> = Vec::new();
     let mut home = DAffine3::IDENTITY;
@@ -86,6 +99,7 @@ fn operands(s: &DocState, keep: bool) -> Result<Vec<(NodeId, Arc<PolyMesh>, DAff
         if out.is_empty() || !keep {
             s.doc.require_unlocked(*n)?;
         }
+        s.doc.require_current(*n)?;
         let world = s.doc.world_matrix(*n);
         if out.is_empty() {
             if world.matrix3.determinant() == 0.0 {
@@ -103,13 +117,17 @@ fn operands(s: &DocState, keep: bool) -> Result<Vec<(NodeId, Arc<PolyMesh>, DAff
 }
 
 /// Gives one occurrence a mesh of its own. Other occurrences of the old shape keep theirs.
-fn give_mesh(doc: &mut Document, n: NodeId, mesh: PolyMesh) -> Result<(), CommandError> {
+fn give_mesh(doc: &mut Document, n: NodeId, mesh: impl Into<Arc<PolyMesh>>) -> Result<(), CommandError> {
     let shape = doc.make_unique(n)?;
     Ok(doc.set_mesh(shape, mesh, None)?)
 }
 
-/// Removes `gone` and puts everything that was below them under `into`.
-fn absorb(doc: &mut Document, into: NodeId, gone: &[NodeId]) -> Result<(), CommandError> {
+/// Removes `gone` and puts everything that was below them under `into`. What only cut one of them is hidden: it is
+/// in the result already.
+fn absorb(s: &mut DocState, into: NodeId, gone: &[NodeId]) -> Result<(), CommandError> {
+    let cutters: Vec<NodeId> =
+        gone.iter().filter_map(|n| s.doc.live_of(*n)).flat_map(|l| &l.steps).map(|c| c.node).filter(|c| *c != into).collect();
+    let doc = &mut s.doc;
     // The survivor may itself sit below one of them.
     if let Some(top) = doc.ancestors(into).into_iter().rev().find(|a| gone.contains(a)) {
         let above = doc.require(top)?.parent;
@@ -122,6 +140,7 @@ fn absorb(doc: &mut Document, into: NodeId, gone: &[NodeId]) -> Result<(), Comma
         }
         doc.remove_node(*g)?;
     }
+    retire(s, &cutters);
     Ok(())
 }
 
@@ -135,42 +154,47 @@ fn combine(s: &mut DocState) -> Result<CommandOutcome, CommandError> {
         None => vec![SelectionItem::component(n, c)],
     });
     give_mesh(&mut s.doc, into, mesh)?;
-    absorb(&mut s.doc, into, &parts[1..].iter().map(|p| p.0).collect::<Vec<_>>())?;
+    absorb(s, into, &parts[1..].iter().map(|p| p.0).collect::<Vec<_>>())?;
     s.selection = Selection::of_objects([into]);
     Ok(CommandOutcome::message(format!("Combine {} into {}", objects(parts.len()), s.doc.require(into)?.name)))
 }
 
-/// A message about a boolean with the names of the objects.
-fn with_names(text: &str, first: &str, second: &str) -> String {
-    let words = [
-        ("he first mesh", format!("'{first}'")),
-        ("he second mesh", format!("'{second}'")),
-        ("he meshes", format!("'{first}' and '{second}'")),
-    ];
-    words.iter().fold(text.to_owned(), |t, (old, new)| t.replace(&format!("T{old}"), new).replace(&format!("t{old}"), new))
+/// The first selected mesh is the target; the others are applied to it one after the other.
+fn plan(s: &DocState, p: &Params, kind: BooleanKind) -> Result<Inputs, CommandError> {
+    if p.flag("live") {
+        return live::plan(s, kind);
+    }
+    let mut parts = operands(s, p.flag("keep"))?.into_iter().map(|(_, mesh, to_base)| Step { mesh, to_base, kind });
+    let base = parts.next().map(|t| t.mesh).ok_or_else(|| CommandError::NeedsSelection("Select a mesh".into()))?;
+    Ok(Inputs { base, steps: parts.collect() })
 }
 
-/// The first selected mesh is the target; the others are applied to it one after the other.
-fn boolean(s: &mut DocState, p: &Params, kind: BooleanKind, what: &str) -> Result<CommandOutcome, CommandError> {
+fn boolean(
+    s: &mut DocState,
+    p: &Params,
+    kind: BooleanKind,
+    what: &str,
+    result: &Result<Solved, Problem>,
+) -> Result<CommandOutcome, CommandError> {
+    if p.flag("live") {
+        return live::apply(s, kind, what, result);
+    }
     let keep = p.flag("keep");
     let parts = operands(s, keep)?;
     let names = parts.iter().map(|p| Ok(s.doc.require(p.0)?.name.clone())).collect::<Result<Vec<_>, CommandError>>()?;
-    // All of them first: with several cutters it matters which one is meant.
-    for ((_, mesh, _), name) in parts.iter().zip(&names) {
-        if let Some(d) = ops::not_solid(mesh) {
-            return Err(CommandError::Failed(format!("'{name}' {}", d.message)));
+    let second = |step: usize| names.get(step + 1).map_or("", String::as_str);
+    let Solved { mesh, maps: steps, notes, cut } = match result {
+        Ok(r) => r,
+        Err(Problem { step, error: CommandError::Failed(text) }) => {
+            return Err(CommandError::Failed(with_names(text, &names[0], second(step.unwrap_or(0)))));
         }
-    }
-    let mut mesh = (*parts[0].1).clone();
-    let mut steps = Vec::new();
-    let mut notes = Vec::new();
-    for ((_, other, to_first), name) in parts[1..].iter().zip(&names[1..]) {
-        let named = |text: &str| with_names(text, &names[0], name);
-        let out = ops::boolean(&mesh, other, to_first, kind).map_err(|e| CommandError::Failed(named(&e.to_string())))?;
-        notes.extend(out.diagnostics.into_iter().map(|d| ops::Diagnostic { message: named(&d.message), ..d }));
-        mesh = out.mesh;
-        steps.push((out.maps, mesh.clone()));
-    }
+        Err(p) => return Err(p.error.clone()),
+    };
+    let named = |(k, d): &(usize, ops::Diagnostic)| ops::Diagnostic {
+        message: with_names(&d.message, &names[0], second(*k)),
+        ..d.clone()
+    };
+    let mut notes: Vec<ops::Diagnostic> = notes.iter().map(named).collect();
     let into = parts[0].0;
     // Operand i comes in at step i - 1 and is part of the target from then on. One that is kept is what it was, and
     // sets go on meaning that one.
@@ -190,24 +214,32 @@ fn boolean(s: &mut DocState, p: &Params, kind: BooleanKind, what: &str) -> Resul
     if shape.is_some_and(|x| s.doc.users_of(x).any(|u| u.id != into && !gone.contains(&u.id))) {
         notes.push(note(format!("'{}' no longer shares its shape", names[0])));
     }
-    give_mesh(&mut s.doc, into, mesh)?;
-    absorb(&mut s.doc, into, &gone)?;
+    give_mesh(&mut s.doc, into, mesh.clone())?;
+    if let Some(shape) = s.doc.require(into)?.shape() {
+        s.doc.set_cut_faces(shape, cut.iter().copied());
+    }
+    absorb(s, into, &gone)?;
     s.selection = Selection::of_objects([into]);
+    Ok(CommandOutcome { notes, ..CommandOutcome::message(summary(what, kind, &names)) })
+}
+
+/// "Difference: Plate minus Pin". The first name is that of the target.
+pub(super) fn summary(what: &str, kind: BooleanKind, names: &[String]) -> String {
     let mut others = names[1..].iter().take(3).cloned().collect::<Vec<_>>();
     if names.len() > 4 {
         others.push(format!("{} more", names.len() - 4));
     }
     let word = if kind == BooleanKind::Difference { "minus" } else { "with" };
-    let message = format!("{what}: {} {word} {}", names[0], others.join(", "));
-    Ok(CommandOutcome { notes, ..CommandOutcome::message(message) })
+    format!("{what}: {} {word} {}", names[0], others.join(", "))
 }
 
 /// A new sibling right after `n`, in the same place and with the same pivot, showing `mesh`.
 fn sibling_with(doc: &mut Document, n: NodeId, mesh: PolyMesh) -> Result<NodeId, CommandError> {
     let old = doc.require(n)?.clone();
     let name = doc.unique_name(&old.name);
-    let meta = doc.shape_of(n).map(|x| x.meta.clone()).unwrap_or_default();
+    let (meta, cut) = doc.shape_of(n).map(|x| (x.meta.clone(), x.cut_faces.clone())).unwrap_or_default();
     let shape = doc.insert_shape(Shape { meta, ..Shape::new(name.clone(), mesh) });
+    doc.set_cut_faces(shape, cut.iter().copied());
     let node =
         Node { parent: old.parent, transform: old.transform, visible: old.visible, ..Node::new(name, Payload::Mesh(shape)) };
     Ok(doc.insert_node(node)?)
@@ -264,6 +296,7 @@ fn extract(s: &mut DocState, duplicate: bool) -> Result<CommandOutcome, CommandE
     for (n, set) in s.selection.by_node() {
         let faces = faces_of(&set);
         s.doc.require_unlocked(n)?;
+        s.doc.require_current(n)?;
         let Some(mesh) = s.doc.mesh_of(n).cloned() else { continue };
         if !duplicate && faces.len() == mesh.faces().len() {
             let name = &s.doc.require(n)?.name;
@@ -310,7 +343,9 @@ mod tests {
         let leaf = put(&mut d, "Leaf", Some(gone2), 7.0);
         let keep = [mid, into, own, side, leaf];
         let before = keep.map(|n| d.world_matrix(n));
-        absorb(&mut d, into, &[gone2, gone1]).unwrap();
+        let mut s = DocState { doc: d, ..DocState::default() };
+        absorb(&mut s, into, &[gone2, gone1]).unwrap();
+        let d = s.doc;
         for (n, m) in keep.iter().zip(before) {
             assert!(d.world_matrix(*n).abs_diff_eq(m, 1e-9));
         }

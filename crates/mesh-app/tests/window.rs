@@ -204,3 +204,40 @@ fn a_closed_socket_ends_its_edit_without_a_window() {
     h.serve(&requests, |_| {});
     assert_eq!(client.join().unwrap(), (true, true));
 }
+
+/// The window goes on while a boolean is computed, and Escape stops it.
+#[test]
+fn a_dense_boolean_does_not_hold_up_the_window() {
+    let mut w = Window::new();
+    let sphere = |x: &str| json!({"radius": "1 cm", "segments": 200, "rings": 120, "position": [x, "3 mm", "2 mm"]});
+    for x in ["0 mm", "4 mm"] {
+        w.call("command.run", json!({"command": "create.sphere", "params": sphere(x)})).unwrap();
+    }
+    let on = json!({"nodes": ["Sphere1", "Sphere2"]});
+    let union = |wait: bool| json!({"command": "mesh.boolean_union", "targets": on, "wait": wait});
+    let nodes = |w: &mut Window| w.call("scene.get", json!({})).unwrap()["nodes"].as_array().unwrap().len();
+    assert_eq!(w.call("command.run", union(false)).unwrap()["pending"], true);
+    let ui = w.call("ui.state", json!({})).unwrap();
+    assert_eq!((&ui["work"]["label"], &ui["work"]["of"]), (&json!("Union"), &json!(1)), "{ui}");
+    w.call("ui.key", json!({"key": "Escape"})).unwrap();
+    let ui = w.call("ui.state", json!({})).unwrap();
+    assert_eq!((&ui["work"], &ui["status"]["message"]), (&Value::Null, &json!("Cancelled Union")));
+    assert_eq!(nodes(&mut w), 2);
+    // The answer has the result, and there were frames meanwhile.
+    let line = json!({"id": 5, "method": "command.run", "params": union(true)}).to_string();
+    let request = mesh_control::Request::parse(&line).unwrap();
+    let (reply, answer) = channel::<Response>();
+    w.tx.send(mesh_app::Incoming::Request { client: 1, request: Box::new(request), reply }).unwrap();
+    let mut frames = 0;
+    let r = loop {
+        w.step();
+        frames += usize::from(w.harness.state().shell().is_working());
+        if let Ok(r) = answer.try_recv() {
+            break r.into_result().unwrap();
+        }
+        assert!(frames < 100_000);
+    };
+    assert_eq!((&r["message"], &r["changed"]), (&json!("Union: Sphere1 with Sphere2"), &json!(true)), "{r}");
+    assert!(r.get("pending").is_none() && frames > 3, "{frames} frames");
+    assert_eq!(nodes(&mut w), 1);
+}

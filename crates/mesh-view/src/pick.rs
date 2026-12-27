@@ -125,7 +125,16 @@ pub(crate) struct Scene<'a> {
 }
 
 impl<'a> Scene<'a> {
+    /// Without the locked ones. While components are picked, a cutter of a live boolean that is not being edited is
+    /// not there either: it is drawn see-through, and what counts is what shows through it.
     pub fn new(view: &'a View, doc: &Document, filter: &PickFilter<'_>) -> Self {
+        let glass = if filter.mode == SelectMode::Object { HashSet::new() } else { doc.cutters() };
+        let edited = |n: NodeId| filter.within.is_some_and(|w| w.contains(&n));
+        Self::with(view, doc, filter, |n| !doc.is_locked(n) && (!glass.contains(&n) || edited(n)))
+    }
+
+    /// With such cutters, for when there is nothing else to pick.
+    pub fn with_cutters(view: &'a View, doc: &Document, filter: &PickFilter<'_>) -> Self {
         Self::with(view, doc, filter, |n| !doc.is_locked(n))
     }
 
@@ -240,17 +249,30 @@ pub(crate) fn rank(a: &Hit, b: &Hit) -> std::cmp::Ordering {
 const ENOUGH: usize = 32;
 
 /// Hits under `pos`, best first: by screen distance class, then depth. Hidden and locked nodes are
-/// skipped; locked ones do not cover what is behind them either. In object mode everything under
+/// skipped; locked ones do not cover what is behind them either, nor do the cutters of live booleans while components of
+/// something else are picked. In object mode everything under
 /// the pointer is listed in depth order, so repeated clicks can cycle through it.
 pub fn pick_at(view: &View, doc: &Document, filter: &PickFilter<'_>, pos: DVec2) -> Vec<Hit> {
-    let scene = Scene::new(view, doc, filter);
+    let hits = pick_in(&Scene::new(view, doc, filter), filter, pos);
+    if hits.is_empty() && leaves_out_cutters(doc, filter) {
+        return pick_in(&Scene::with_cutters(view, doc, filter), filter, pos);
+    }
+    hits
+}
+
+/// Whether [`Scene::new`] has left out cutters that may be picked.
+pub(crate) fn leaves_out_cutters(doc: &Document, filter: &PickFilter<'_>) -> bool {
+    filter.mode != SelectMode::Object && filter.within.is_none() && !doc.cutters().is_empty()
+}
+
+fn pick_in(scene: &Scene<'_>, filter: &PickFilter<'_>, pos: DVec2) -> Vec<Hit> {
     match filter.mode.component() {
-        None => objects_at(&scene, filter, pos),
-        Some(ComponentKind::Face) => faces_at(&scene, filter, pos),
+        None => objects_at(scene, filter, pos),
+        Some(ComponentKind::Face) => faces_at(scene, filter, pos),
         Some(kind) => {
             let mut hits = Vec::new();
             for o in scene.occurrences.iter().filter(|o| o.open) {
-                near_components(&scene, o, kind, filter.tolerance, pos, &mut hits);
+                near_components(scene, o, kind, filter.tolerance, pos, &mut hits);
             }
             hits.sort_by(rank);
             hits.into_iter().filter(|h| filter.sees_all() || scene.visible(h.world)).take(ENOUGH).collect()
@@ -472,5 +494,38 @@ mod tests {
             pick_at(&v, e.document(), &f, centre)[0].world.z
         };
         assert!((depth(false) - 0.06).abs() < 1e-12 && (depth(true) - 0.04).abs() < 1e-12);
+    }
+    #[test]
+    fn what_is_edited_is_picked_through_the_cutters_of_a_live_boolean() {
+        let mut e = Engine::default();
+        let mut make = |size: f64, depth: f64, x: f64| {
+            let call = CommandCall::new("create.box").with("width", size).with("height", size).with("depth", depth);
+            e.run(&call.with("position", json!([x, 0, 0]))).unwrap().created[0]
+        };
+        // Seen from the front, the pin sticks out of the plate towards the viewer.
+        let (plate, pin) = (make(0.06, 0.01, 0.0), make(0.02, 0.05, 0.0));
+        let targets = mesh_scene::Targets::nodes([plate, pin]);
+        e.run(&CommandCall::new("mesh.boolean_difference").with("live", true).on(targets)).unwrap();
+        let v = View::new(Camera::new(ViewPreset::Front), DVec2::splat(400.0), 1.0);
+        let pick = |mode, within: Option<&[NodeId]>, x: f64| {
+            let f = PickFilter { within, ..PickFilter::new(mode) };
+            pick_at(&v, e.document(), &f, DVec2::new(200.0 + x, 200.0)).first().map(|h| h.item.node)
+        };
+        // 2 points are a millimeter: the edge of the hole is at 20 points.
+        assert_eq!(pick(SelectMode::Object, None, 10.0), Some(pin));
+        assert_eq!(pick(SelectMode::Edge, Some(&[plate]), 17.0), Some(plate));
+        assert_eq!(pick(SelectMode::Edge, None, 17.0), Some(plate));
+        assert_eq!(pick(SelectMode::Edge, Some(&[pin]), 17.0), Some(pin));
+        // In the hole there is nothing of the plate. Without an edited mesh the cutter can be meant.
+        assert_eq!(pick(SelectMode::Face, Some(&[plate]), 5.0), None);
+        assert_eq!(pick(SelectMode::Face, None, 5.0), Some(pin));
+        let all = |within: Option<&[NodeId]>, half: f64| {
+            let f = PickFilter { within, ..PickFilter::new(SelectMode::Face) };
+            let (a, b) = (DVec2::splat(200.0 - half), DVec2::splat(200.0 + half));
+            let items = crate::pick_rect(&v, e.document(), &f, a, b).unwrap();
+            items.into_iter().map(|i| i.node).collect::<HashSet<_>>()
+        };
+        assert_eq!((all(None, 40.0), all(None, 10.0)), ([plate].into(), [pin].into()));
+        assert_eq!((all(Some(&[plate]), 40.0), all(Some(&[plate]), 10.0)), ([plate].into(), HashSet::new()));
     }
 }

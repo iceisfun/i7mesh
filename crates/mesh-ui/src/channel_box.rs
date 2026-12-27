@@ -2,13 +2,15 @@
 //! moves them all by the same amount.
 
 use crate::option_box::choice_label;
+use crate::relations::{KINDS, Relations, kind_id, name as name_of};
 use crate::scrub::{self, ScrubStep};
 use crate::widgets::Tag;
 use crate::{Shell, theme};
 use egui::{Align, CollapsingHeader, ComboBox, Grid, Layout, RichText, ScrollArea, Ui};
+use mesh_core::NodeId;
 use mesh_core::units::format_number;
 use mesh_core::{LengthUnit, Transform};
-use mesh_scene::{CommandCall, Node, ParamKind, ParamSpec, SelectMode};
+use mesh_scene::{CommandCall, LiveState, Node, ParamKind, ParamSpec, SelectMode, SelectOp, SelectionItem, Targets};
 use serde_json::{Value, json};
 
 const FIELD: f32 = 104.0;
@@ -31,7 +33,9 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
         };
         let others = objects.len() - 1;
         let transforms: Vec<Transform> = objects.iter().filter_map(|n| doc.node(*n)).map(|n| n.transform).collect();
-        let source = doc.shape_of(node.id).and_then(|s| s.source);
+        let source = doc.shape_of(node.id).and_then(|s| s.inputs());
+        let live = Relations::of(doc);
+        let copied = doc.shape_of(node.id).and_then(|s| s.live.as_ref()).map(|l| l.target).filter(|t| *t != node.id);
         let width = ui.available_width() - 14.0;
         let rename = |name: String| CommandCall::new("edit.rename").with("name", name);
         shell.value_field(ui, "channel.name", "Name", &node.name, width, rename);
@@ -40,6 +44,9 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
         }
         ui.add_space(2.0);
         channels(shell, ui, &node, &transforms);
+        if live.targets.contains_key(&node.id) || live.cuts.contains_key(&node.id) || copied.is_some() {
+            section(ui, "Boolean", true, |ui| boolean(shell, ui, node.id, &live, copied));
+        }
         if let Some(source) = source {
             section(ui, "Inputs", true, |ui| inputs(shell, ui, &json!(source)));
         }
@@ -155,6 +162,91 @@ fn drag_label(
         scrub::label(ui, &mut shell.scrub, &shell.prefs, id, RichText::new(text), help, base).1
     })
     .inner
+}
+
+/// The part of the object in live booleans: how its result stands, what cuts it, and what it cuts.
+fn boolean(shell: &mut Shell, ui: &mut Ui, node: NodeId, live: &Relations, copied: Option<NodeId>) {
+    let name = |shell: &Shell, n: NodeId| name_of(shell.engine().document(), n).to_owned();
+    if let Some(t) = copied {
+        let text = format!("Shows the result of {}, which it shares its shape with", name(shell, t));
+        ui.label(&text).tag("channel.boolean.copy", &text, "label");
+    }
+    if let Some(t) = live.targets.get(&node) {
+        let (text, color) = match &t.state {
+            LiveState::Current => ("The result is up to date", None),
+            LiveState::Working => ("Being computed; this is the last result", Some(theme::of(ui.ctx()).accent)),
+            LiveState::Failed(_) => ("This is the last result, not the present one", Some(theme::of(ui.ctx()).error)),
+        };
+        let line = RichText::new(text);
+        let line = color.map_or(line.clone().weak(), |c| line.color(c));
+        ui.label(line).tag_with("channel.boolean.state", text, "label", None, t.state_id().into());
+        if let Some(why) = t.reason() {
+            ui.colored_label(theme::of(ui.ctx()).error, why).tag("channel.boolean.reason", why, "label");
+        }
+        Grid::new("cutters").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+            for (i, c) in t.cutters.iter().enumerate() {
+                let help = "Select this cutter";
+                partner(shell, ui, &format!("channel.boolean.cutter.{i}"), c.node, help);
+                kind_menu(shell, ui, &format!("channel.boolean.cutter.{i}.kind"), c.kind, [node, c.node]);
+                ui.end_row();
+            }
+        });
+        let on = Targets::nodes([node]);
+        ui.horizontal(|ui| {
+            for (id, text, call, help) in [
+                ("cutters", "Select Cutters", CommandCall::new("select.boolean_partner"), "Select everything that cuts this"),
+                ("bake", "Bake", CommandCall::new("mesh.boolean_bake").on(on.clone()), "Keep the result as an ordinary mesh"),
+                ("update", "Update", CommandCall::new("mesh.boolean_update"), "Try again to compute the result"),
+            ] {
+                if id == "update" && t.reason().is_none() {
+                    continue;
+                }
+                if ui.small_button(text).tag(format!("channel.boolean.{id}"), text, "button").help(help).clicked() {
+                    shell.dispatch(&call).ok();
+                }
+            }
+        });
+    }
+    if let Some(cuts) = live.cuts.get(&node) {
+        ui.weak("Cutter of");
+        Grid::new("targets").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+            for (i, c) in cuts.iter().enumerate() {
+                partner(shell, ui, &format!("channel.boolean.target.{i}"), c.node, "Select this target");
+                kind_menu(shell, ui, &format!("channel.boolean.target.{i}.kind"), c.kind, [c.node, node]);
+                ui.end_row();
+            }
+        });
+    }
+}
+
+/// The name of an object in the label column; a click selects it.
+fn partner(shell: &mut Shell, ui: &mut Ui, id: &str, node: NodeId, help: &str) {
+    let name = name_of(shell.engine().document(), node).to_owned();
+    right_aligned(ui, |ui| {
+        let text = RichText::new(&name).color(theme::of(ui.ctx()).accent);
+        let r = ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click())).tag(id, &name, "button").help(help);
+        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.clicked() {
+            let op = crate::viewport::op_of(ui.input(|i| i.modifiers));
+            let op = if op == SelectOp::Toggle { SelectOp::Add } else { op };
+            shell.select(&[SelectionItem::object(node)], op);
+        }
+    });
+}
+
+/// What a cutter does to a target. `between` names the two.
+fn kind_menu(shell: &mut Shell, ui: &mut Ui, id: &str, now: mesh_ops::BooleanKind, between: [NodeId; 2]) {
+    let text = |k| crate::menus::title_case(kind_id(k));
+    let r = ComboBox::from_id_salt(id).width(FIELD).selected_text(text(now)).show_ui(ui, |ui| {
+        for k in KINDS {
+            let r = ui.selectable_label(k == now, text(k)).tag(format!("{id}:{}", kind_id(k)), text(k), "button");
+            if r.clicked() && k != now {
+                let call = CommandCall::new("mesh.boolean_kind").with("kind", kind_id(k)).on(Targets::nodes(between));
+                shell.dispatch(&call).ok();
+            }
+        }
+    });
+    r.response.tag_with(id, "Kind", "menu", None, kind_id(now).into()).help("What the cutter does to the target");
 }
 
 /// The creation parameters, while the mesh still follows them.

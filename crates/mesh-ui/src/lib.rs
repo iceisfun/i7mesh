@@ -28,6 +28,7 @@ mod prefs;
 mod query;
 mod radial;
 mod recovery;
+mod relations;
 mod scrub;
 mod settings_commands;
 mod shelf;
@@ -40,6 +41,7 @@ mod tools;
 mod updates;
 mod viewport;
 pub mod widgets;
+mod work;
 mod workspace;
 
 pub use keymap::{Binding, KeyCombo, Keymap, Slot, Trigger};

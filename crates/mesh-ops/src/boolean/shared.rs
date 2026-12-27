@@ -2,15 +2,18 @@
 //! edges, whichever operand the kernel says it comes from.
 
 use super::kernel::Soup;
+use crate::watch::{Cancelled, Watch};
 use mesh_core::{Aabb, DVec3};
 
 /// Gives triangles of the second operand that lie on a face of the first one to that face.
 /// Tags of the second begin at `second_tag`. Returns whether that was all there is to do: a triangle that covers
 /// several faces of the first, or lies on one only in part, stays as it is, and edges of the first are missing.
-pub(super) fn give_back(first: &Soup, second_tag: u32, out: &mut Soup, tolerance: f64) -> bool {
+pub(super) fn give_back(first: &Soup, second_tag: u32, out: &mut Soup, tolerance: f64, watch: &Watch) -> Result<bool, Cancelled> {
     let tree = Tree::new(first);
     let mut whole = true;
-    for (t, tag) in out.triangles.iter().zip(&mut out.tags).filter(|(_, tag)| **tag >= second_tag) {
+    let second = out.triangles.iter().zip(&mut out.tags).filter(|(_, tag)| **tag >= second_tag);
+    for (i, (t, tag)) in second.enumerate() {
+        watch.every(i)?;
         let p = t.map(|v| out.positions[v]);
         let normal = (p[1] - p[0]).cross(p[2] - p[0]);
         let (area, normal) = (0.5 * normal.length(), normal.normalize_or_zero());
@@ -39,7 +42,7 @@ pub(super) fn give_back(first: &Soup, second_tag: u32, out: &mut Soup, tolerance
             whole = false;
         }
     }
-    whole
+    Ok(whole)
 }
 
 /// The area that two triangles in one plane with normal `n` have in common.

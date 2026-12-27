@@ -8,6 +8,7 @@ mod container;
 mod export;
 mod import;
 mod json;
+mod live_record;
 mod polygon;
 mod profile;
 mod scene_record;

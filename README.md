@@ -68,6 +68,9 @@ First steps:
 | Part of a loop, ring or row of faces | click one end, Shift + double click the other; a direct neighbor gives all of it |
 | Rim of a hole or a cap | pick one edge of it, Select > Rim |
 | Drill, join, intersect | select the target, Shift + click the others, Mesh > Boolean |
+| A hole that can be moved later | the same with Live Difference: the cutter stays, see-through, and the hole follows it. Bake Boolean ends that, and so does an edit of the result |
+| The walls of a hole | Select > Cut Faces |
+| Stop a long boolean | Escape, or Cancel in the status bar |
 | Frame the selection, everything | F, A over a pane |
 | Extrude, bevel | Ctrl+E, Ctrl+B |
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z |

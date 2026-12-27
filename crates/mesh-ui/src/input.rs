@@ -246,6 +246,8 @@ fn escape(shell: &mut Shell, menu: bool) {
         shell.dialog = None;
     } else if shell.drop_question() {
         // Of the Hotkey Editor, which stays.
+    } else if shell.is_working() {
+        shell.dispatch(&CommandCall::new("edit.cancel_work")).ok();
     } else if let Some(b) = shell.option_boxes.pop() {
         b.discard(shell);
     } else if shell.shortcuts.take().is_none() {

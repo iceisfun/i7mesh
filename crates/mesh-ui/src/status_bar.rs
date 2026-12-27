@@ -103,12 +103,13 @@ pub(crate) fn show_bottom(shell: &mut Shell, ui: &mut Ui) {
             let level = format!("{:?}", status.level).to_lowercase();
             // The result was asked for, the help was not: it gets what is left. What does not fit is
             // shown when the pointer rests on it.
-            let most = ui.available_width() * 0.75;
+            let most = ui.available_width() * if shell.is_working() { 0.5 } else { 0.75 };
             ui.scope(|ui| {
                 ui.set_max_width(most);
                 ui.add(Label::new(text).truncate()).tag_with("status.message", &status.message, "label", None, json!(level));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                crate::work::show(shell, ui);
                 let help = if shell.help.is_empty() { hint(shell) } else { shell.help.clone() };
                 ui.add(Label::new(RichText::new(&help).weak()).truncate()).tag("status.help", &help, "label");
             });

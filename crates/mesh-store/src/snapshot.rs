@@ -1,12 +1,13 @@
 use crate::container::{self, ATTRIBUTES, Objects, PART, POLYGON, PROJECT, SCENE, name_of, object_digest, parse};
 use crate::json::{Fields, to_bytes};
+use crate::live_record::{self as live, Digests, LiveRecord, Unlinked};
 use crate::polygon::{apply_attributes, encode_attributes};
 use crate::scene_record::{Kind, MAX_DEPTH, NodeRecord, decode_materials, encode_materials};
 use crate::{StoreError, atomic, decode_polygon, encode_polygon};
 use mesh_core::memory::{Memory, text};
 use mesh_core::{LengthUnit, NodeId, ShapeId};
 use mesh_ops::{FACE_BYTES, PrimitiveSource};
-use mesh_scene::{Document, Node, Payload, RawObject, SelectionItem, Shape, StoredShape};
+use mesh_scene::{Document, LiveState, Node, Payload, RawObject, SelectionItem, Shape, StoredShape};
 use mesh_topology::PolyMesh;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -18,7 +19,8 @@ use std::sync::Arc;
 const GROUP_NODES: &str = "group-nodes.v1";
 const KNOWN_FEATURES: [&str; 2] = [GROUP_NODES, POLYGON];
 
-/// Keys of a part record that become fields of [`Shape`]. The others are its `meta`.
+/// Keys of a part record that become fields of [`Shape`]. The others are its `meta`, and so is a boolean that this
+/// version cannot read.
 const PART_FIELDS: [&str; 4] = ["label", "primitive", "refs", "shape_id"];
 
 #[derive(Debug)]
@@ -171,7 +173,15 @@ fn read_nodes(doc: &mut Document, objects: &Objects, scene: &Record, warnings: &
 
     // Parents first, brothers and sisters in list order.
     let refs: HashMap<&str, &str> = scene.get(|m| m.refs())?.into_iter().collect();
-    let mut parts = Parts { objects, loaded: HashMap::new(), meshes: HashMap::new(), finished: HashMap::new() };
+    let mut parts = Parts {
+        objects,
+        loaded: HashMap::new(),
+        meshes: HashMap::new(),
+        finished: HashMap::new(),
+        digests: HashMap::new(),
+        live: Vec::new(),
+        unread: Vec::new(),
+    };
     let mut open: Vec<(usize, usize)> = children.get(&None).into_iter().flatten().rev().map(|i| (0, *i)).collect();
     while let Some((depth, i)) = open.pop() {
         let n = &nodes[i];
@@ -207,6 +217,11 @@ fn read_nodes(doc: &mut Document, objects: &Objects, scene: &Record, warnings: &
     if doc.node_count() != nodes.len() {
         return Err(scene.damaged("some nodes are their own ancestors"));
     }
+    for (shape, why) in parts.unread {
+        let name = doc.users_of(shape).next().map_or("", |n| n.name.as_str());
+        warnings.push(format!("the live boolean of '{name}' cannot be read, so it is an ordinary mesh: {why}"));
+    }
+    live::link(doc, parts.live, &parts.digests, warnings);
     Ok(())
 }
 
@@ -217,7 +232,12 @@ struct Parts<'a> {
     meshes: HashMap<String, PolyMesh>,
     /// By the records of the surface and of the attributes. Copies share their mesh again, as they did when
     /// they were saved.
-    finished: HashMap<(String, Option<String>), Arc<PolyMesh>>,
+    finished: HashMap<Digests, Arc<PolyMesh>>,
+    /// The records of the mesh of every shape.
+    digests: HashMap<ShapeId, Digests>,
+    live: Vec<Unlinked>,
+    /// Shapes with something that should be a live boolean, and what is wrong with it.
+    unread: Vec<(ShapeId, String)>,
 }
 
 impl Parts<'_> {
@@ -232,6 +252,63 @@ impl Parts<'_> {
         }
         let surface = part.get(|m| m.reference("surface"))?;
         let attributes = part.get(|m| m.refs())?.into_iter().find(|(a, _)| *a == "attributes").map(|(_, d)| d);
+        let (mesh, fits) = self.mesh(surface, attributes, &fields.label, warnings)?;
+        if mesh.faces().iter().any(|f| f.loops.len() > 1) {
+            warnings.push(format!("'{}' has faces with inner loops, which this version cannot draw or export", fields.label));
+        }
+        let mut id: ShapeId = part.get(|m| m.parsed("shape_id"))?;
+        if doc.shape(id).is_some() {
+            // Two revisions of one published part in the same scene.
+            id = ShapeId::new();
+        }
+        let mut meta = fields.meta;
+        let cut_faces = meta.get(live::CUT_FACES).and_then(|v| live::decode_faces(v, &mesh));
+        if cut_faces.is_some() {
+            meta.remove(live::CUT_FACES);
+        }
+        // Without attributes that fit, it is not the mesh that the records describe.
+        self.digests.insert(id, (surface.to_owned(), attributes.map(|a| if fits { a.to_owned() } else { String::new() })));
+        let stored = Some(StoredShape { part: digest.to_owned(), surface: surface.to_owned() });
+        if let Some(record) = fields.live {
+            let refs: HashMap<&str, &str> = part.get(|m| m.refs())?.into_iter().collect();
+            let base = part.get(|m| m.reference(live::BASE))?;
+            match self.mesh(base, refs.get(live::BASE_ATTRIBUTES).copied(), &fields.label, warnings) {
+                Ok((base, _)) => {
+                    if record.unknown_primitive {
+                        warnings.push(format!("the creation inputs of '{}' are not known to this version", fields.label));
+                    }
+                    self.live.push(Unlinked { shape: id, record, base });
+                }
+                Err(e @ StoreError::TooLarge(_)) => return Err(e),
+                Err(e) => {
+                    self.unread.push((id, e.to_string()));
+                    // What cannot be read stays as it is.
+                    meta = PartFields::plain(&part.map).map_err(|e| part.damaged(e))?.meta;
+                }
+            }
+        } else if let Some(e) = fields.unread {
+            self.unread.push((id, e));
+        }
+        doc.insert_shape(Shape {
+            id,
+            stored,
+            source: fields.source,
+            meta,
+            cut_faces: Arc::new(cut_faces.unwrap_or_default()),
+            ..Shape::new(fields.label, mesh)
+        });
+        self.loaded.insert(digest.to_owned(), id);
+        Ok(id)
+    }
+
+    /// The mesh of two records, and whether the attributes belong to it.
+    fn mesh(
+        &mut self,
+        surface: &str,
+        attributes: Option<&str>,
+        label: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Arc<PolyMesh>, bool), StoreError> {
         let mut mesh = self.surface(surface)?;
         let key = (surface.to_owned(), attributes.map(str::to_owned));
         let known = self.finished.get(&key).cloned();
@@ -246,30 +323,18 @@ impl Parts<'_> {
                     None => {
                         fits = false;
                         warnings.push(format!(
-                            "the uvs, hard edges and materials of '{}' belong to other geometry and were dropped",
-                            fields.label
+                            "the uvs, hard edges and materials of '{label}' belong to other geometry and were dropped"
                         ));
                     }
                 }
             }
-        }
-        if mesh.faces().iter().any(|f| f.loops.len() > 1) {
-            warnings.push(format!("'{}' has faces with inner loops, which this version cannot draw or export", fields.label));
-        }
-        let mut id: ShapeId = part.get(|m| m.parsed("shape_id"))?;
-        if doc.shape(id).is_some() {
-            // Two revisions of one published part in the same scene.
-            id = ShapeId::new();
         }
         let mesh = known.unwrap_or_else(|| Arc::new(mesh));
         if fits {
             // One that does not fit is reported for every part.
             self.finished.insert(key, mesh.clone());
         }
-        let stored = Some(StoredShape { part: digest.to_owned(), surface: surface.to_owned() });
-        doc.insert_shape(Shape { id, stored, source: fields.source, meta: fields.meta, ..Shape::new(fields.label, mesh) });
-        self.loaded.insert(digest.to_owned(), id);
-        Ok(id)
+        Ok((mesh, fits))
     }
 
     fn surface(&mut self, digest: &str) -> Result<PolyMesh, StoreError> {
@@ -292,16 +357,56 @@ fn rename(e: StoreError, record: String) -> StoreError {
 }
 
 /// What a part record says apart from its geometry and id.
-#[derive(PartialEq)]
 struct PartFields {
     label: String,
     source: Option<PrimitiveSource>,
+    live: Option<LiveRecord>,
+    /// Why there is no `live` although the record has something of that name.
+    unread: Option<String>,
     /// Including, under `refs`, the references this version does not know.
     meta: Map<String, Value>,
 }
 
 impl PartFields {
     fn decode(m: &Map<String, Value>) -> Result<Self, String> {
+        let mut out = PartFields::plain(m)?;
+        let Some(v) = m.get(live::FIELD) else { return Ok(out) };
+        match LiveRecord::decode(v).and_then(|l| m.reference(live::BASE).map(|_| l)) {
+            Err(e) => out.unread = Some(e),
+            Ok(l) => {
+                out.live = Some(l);
+                out.source = None;
+                out.meta.remove(live::FIELD);
+                let mut refs = out.meta.remove("refs").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                refs.retain(|a, _| a != live::BASE && a != live::BASE_ATTRIBUTES);
+                if !refs.is_empty() {
+                    out.meta.insert("refs".into(), refs.into());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a record with these fields says what the shape is. Its meshes are not compared.
+    fn describe(mut self, shape: &Shape) -> bool {
+        if let Some(faces) = self.meta.get(live::CUT_FACES).and_then(|v| live::decode_faces(v, &shape.mesh)) {
+            self.meta.remove(live::CUT_FACES);
+            if faces != *shape.cut_faces {
+                return false;
+            }
+        } else if !shape.cut_faces.is_empty() {
+            return false;
+        }
+        let live = match (&self.live, shape.live.as_deref()) {
+            (None, None) => true,
+            (Some(r), Some(l)) => r.describes(l),
+            _ => false,
+        };
+        live && self.label == shape.label && self.source == shape.source && self.meta == shape.meta
+    }
+
+    /// Without the live boolean, which stays among the unknown fields.
+    fn plain(m: &Map<String, Value>) -> Result<Self, String> {
         let mut meta: Map<String, Value> =
             m.iter().filter(|(k, _)| !PART_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         let refs: Map<String, Value> = m
@@ -314,7 +419,7 @@ impl PartFields {
             meta.insert("refs".into(), refs.into());
         }
         let source = m.get("primitive").and_then(|v| PrimitiveSource::deserialize(v).ok());
-        Ok(PartFields { label: m.text("label")?.to_owned(), source, meta })
+        Ok(PartFields { label: m.text("label")?.to_owned(), source, live: None, unread: None, meta })
     }
 }
 
@@ -349,7 +454,25 @@ fn write(doc: &Document, path: &Path, compare: bool) -> Result<SaveReport, Store
             text(left)
         )));
     }
-    let mut w = Writer { doc, old: &doc.raw_objects, new: Objects::new(), encoded: HashMap::new(), warnings: Vec::new() };
+    let mut w = Writer {
+        doc,
+        old: &doc.raw_objects,
+        new: Objects::new(),
+        encoded: HashMap::new(),
+        kept: HashMap::new(),
+        warnings: Vec::new(),
+    };
+    // Such a mesh is computed again on opening. A program that knows nothing of live booleans takes it for the final one.
+    for r in doc.live_report() {
+        let why = match r.state {
+            LiveState::Current => continue,
+            LiveState::Working => "is still being cut".to_owned(),
+            LiveState::Failed(why) => format!("does not show its present cutters ({why})"),
+        };
+        let name = doc.node(r.target).map_or("", |n| n.name.as_str());
+        let old = "which i7mesh 0.1.6 and older show as if it were the present one";
+        w.warnings.push(format!("'{name}' {why}; the file has its last result, {old}"));
+    }
     let root = w.project()?;
     let Writer { new, mut warnings, .. } = w;
     let objects = container::closure(&root, |d| Ok(new.get(d).or_else(|| doc.raw_objects.get(d)).cloned()))?;
@@ -422,7 +545,16 @@ fn difference(want: &Document, have: &Document) -> Option<String> {
             return Some(format!("the node '{}'", a.name));
         }
         let same = match (want.shape_of(a.id), have.shape_of(b.id)) {
-            (Some(x), Some(y)) => x.label == y.label && x.source == y.source && same_mesh(&x.mesh, &y.mesh),
+            (Some(x), Some(y)) => {
+                let live = match (x.live.as_deref(), y.live.as_deref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        (a.target, a.base_source, &a.steps) == (b.target, b.base_source, &b.steps) && same_mesh(&a.base, &b.base)
+                    }
+                    _ => false,
+                };
+                live && x.label == y.label && x.source == y.source && x.cut_faces == y.cut_faces && same_mesh(&x.mesh, &y.mesh)
+            }
             (None, None) => true,
             _ => false,
         };
@@ -439,7 +571,9 @@ struct Writer<'a> {
     old: &'a Objects,
     new: Objects,
     /// The surface record and the attributes record of every mesh written so far.
-    encoded: HashMap<*const PolyMesh, (String, Option<String>)>,
+    encoded: HashMap<*const PolyMesh, Digests>,
+    /// The same for meshes in part records that were taken over from the old file.
+    kept: HashMap<*const PolyMesh, Digests>,
     warnings: Vec<String>,
 }
 
@@ -509,7 +643,7 @@ impl Writer<'_> {
         let mut refs = old_refs.clone();
         refs.retain(|a, _| !used.contains(a));
 
-        let mut parts: HashMap<ShapeId, String> = HashMap::new();
+        let parts = self.parts()?;
         let mut nodes = Vec::with_capacity(doc.node_count());
         for (_, n) in doc.walk() {
             let old_node = old_nodes.get(&n.id);
@@ -517,18 +651,7 @@ impl Writer<'_> {
             let alias = match n.shape() {
                 None => None,
                 Some(id) => {
-                    let shape = doc.shape(id).ok_or(mesh_scene::SceneError::MissingShape(id))?;
-                    let digest = match parts.get(&id) {
-                        Some(d) => d.clone(),
-                        None => {
-                            let d = self.part(shape).map_err(|e| match e {
-                                StoreError::CannotSave(e) => StoreError::CannotSave(format!("'{}': {e}", n.name)),
-                                e => e,
-                            })?;
-                            parts.insert(id, d.clone());
-                            d
-                        }
-                    };
+                    let digest = parts.get(&id).ok_or(mesh_scene::SceneError::MissingShape(id))?.clone();
                     if pin.as_ref().is_some_and(|p| p.revision != digest) {
                         // Its geometry was changed through another object that shares the shape.
                         pin = None;
@@ -580,34 +703,79 @@ impl Writer<'_> {
         Ok(self.put_json(SCENE, old, m))
     }
 
+    /// The part records of all shapes in the scene. Cutters come before what they cut, which names their records.
+    fn parts(&mut self) -> Result<HashMap<ShapeId, String>, StoreError> {
+        let doc = self.doc;
+        let live: HashMap<ShapeId, usize> = doc.live_report().into_iter().enumerate().map(|(i, r)| (r.shape, i + 1)).collect();
+        let mut nodes: Vec<(ShapeId, &Node)> = doc.walk().into_iter().filter_map(|(_, n)| Some((n.shape()?, n))).collect();
+        nodes.sort_by_key(|(s, _)| live.get(s));
+        let mut out = HashMap::new();
+        for (id, n) in nodes {
+            if out.contains_key(&id) {
+                continue;
+            }
+            let shape = doc.shape(id).ok_or(mesh_scene::SceneError::MissingShape(id))?;
+            let digest = self.part(shape).map_err(|e| match e {
+                StoreError::CannotSave(e) => StoreError::CannotSave(format!("'{}': {e}", n.name)),
+                e => e,
+            })?;
+            out.insert(id, digest);
+        }
+        Ok(out)
+    }
+
+    fn mesh(&mut self, mesh: &Arc<PolyMesh>) -> Result<Digests, StoreError> {
+        if let Some(known) = self.encoded.get(&Arc::as_ptr(mesh)) {
+            return Ok(known.clone());
+        }
+        let surface = self.put(POLYGON, encode_polygon(mesh)?);
+        let attributes = encode_attributes(mesh, &surface)?.map(|data| self.put(ATTRIBUTES, data));
+        self.encoded.insert(Arc::as_ptr(mesh), (surface.clone(), attributes.clone()));
+        Ok((surface, attributes))
+    }
+
     fn part(&mut self, shape: &Shape) -> Result<String, StoreError> {
-        let fields = PartFields { label: shape.label.clone(), source: shape.source, meta: shape.meta.clone() };
         if let Some(s) = &shape.stored
             && let Some(o) = self.old.get(&s.part)
-            && PartFields::decode(&parse(o, &s.part)?).is_ok_and(|f| f == fields)
         {
-            return Ok(s.part.clone());
-        }
-        let (surface, attributes) = match self.encoded.get(&Arc::as_ptr(&shape.mesh)) {
-            Some(known) => known.clone(),
-            None => {
-                let surface = self.put(POLYGON, encode_polygon(&shape.mesh)?);
-                let attributes = encode_attributes(&shape.mesh, &surface)?.map(|data| self.put(ATTRIBUTES, data));
-                self.encoded.insert(Arc::as_ptr(&shape.mesh), (surface.clone(), attributes.clone()));
-                (surface, attributes)
+            let old = parse(o, &s.part)?;
+            if PartFields::decode(&old).is_ok_and(|f| f.describe(shape)) {
+                if let Ok(surface) = old.reference("surface") {
+                    let attributes = old.reference("attributes").ok().map(str::to_owned);
+                    self.kept.insert(Arc::as_ptr(&shape.mesh), (surface.to_owned(), attributes));
+                }
+                return Ok(s.part.clone());
             }
-        };
-        let mut m = fields.meta;
+        }
+        let (surface, attributes) = self.mesh(&shape.mesh)?;
+        let mut m = shape.meta.clone();
         let mut refs = m.remove("refs").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        if let Some(l) = shape.live.as_deref() {
+            let (base, more) = self.mesh(&l.base)?;
+            refs.insert(live::BASE.into(), base.into());
+            refs.remove(live::BASE_ATTRIBUTES);
+            if let Some(a) = more {
+                refs.insert(live::BASE_ATTRIBUTES.into(), a.into());
+            }
+            let result = (surface.clone(), attributes.clone());
+            let record = LiveRecord::encode(l, &result, |m| match self.kept.get(&Arc::as_ptr(m)) {
+                Some(known) => Ok(known.clone()),
+                None => self.mesh(m),
+            })?;
+            m.insert(live::FIELD.into(), record);
+        }
+        if !shape.cut_faces.is_empty() {
+            m.insert(live::CUT_FACES.into(), live::encode_faces(&shape.cut_faces));
+        }
         if let Some(a) = attributes {
             refs.insert("attributes".into(), a.into());
         }
         refs.insert("surface".into(), surface.into());
         m.insert("refs".into(), refs.into());
-        m.insert("label".into(), fields.label.into());
+        m.insert("label".into(), shape.label.clone().into());
         m.insert("shape_id".into(), json!(shape.id));
         m.entry("source").or_insert_with(|| "baked".into());
-        if let Some(s) = fields.source {
+        if let Some(s) = shape.source {
             m.insert("primitive".into(), json!(s));
         }
         Ok(self.put(PART, to_bytes(&Value::Object(m))))

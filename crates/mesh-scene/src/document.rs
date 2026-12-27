@@ -1,10 +1,11 @@
-use crate::SelectionItem;
-use mesh_core::{Aabb, ComponentId, DAffine3, DVec3, DocumentId, LengthUnit, NodeId, ShapeId, Transform};
+use crate::live::existing;
+use crate::{Live, SelectionItem};
+use mesh_core::{Aabb, ComponentId, DAffine3, DVec3, DocumentId, FaceId, LengthUnit, NodeId, ShapeId, Transform};
 use mesh_ops::PrimitiveSource;
 use mesh_topology::PolyMesh;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
@@ -181,6 +182,10 @@ pub struct Shape {
     pub mesh: Arc<PolyMesh>,
     /// The creation inputs while they still describe the mesh.
     pub source: Option<PrimitiveSource>,
+    /// Set while the mesh is the result of a live boolean.
+    pub live: Option<Arc<Live>>,
+    /// The faces that the last boolean took from the cutters, as far as they still exist.
+    pub cut_faces: Arc<BTreeSet<FaceId>>,
     /// Extra fields of the part record, written back unchanged.
     pub meta: Map<String, Value>,
     pub stored: Option<StoredShape>,
@@ -188,7 +193,32 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(label: impl Into<String>, mesh: impl Into<Arc<PolyMesh>>) -> Self {
-        Shape { id: ShapeId::new(), label: label.into(), mesh: mesh.into(), source: None, meta: Map::new(), stored: None }
+        Shape {
+            id: ShapeId::new(),
+            label: label.into(),
+            mesh: mesh.into(),
+            source: None,
+            live: None,
+            cut_faces: Arc::default(),
+            meta: Map::new(),
+            stored: None,
+        }
+    }
+
+    /// Whether the two are the same content by identity. The result of a live boolean is not content: it follows
+    /// from the rest.
+    fn same_as(&self, o: &Shape) -> bool {
+        let same = match (&self.live, &o.live) {
+            (None, None) => Arc::ptr_eq(&self.mesh, &o.mesh),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same_definition(b),
+            _ => false,
+        };
+        same && self.source == o.source && self.label == o.label
+    }
+
+    /// The meshes that it holds: the one that is shown, and the one before the cuts of a live boolean.
+    fn meshes(&self) -> impl Iterator<Item = &Arc<PolyMesh>> {
+        std::iter::once(&self.mesh).chain(self.live.as_ref().map(|l| &l.base))
     }
 }
 
@@ -269,11 +299,7 @@ impl Document {
             && self.nodes.len() == o.nodes.len()
             && self.nodes.iter().zip(&o.nodes).all(|(a, b)| a.0 == b.0 && (Arc::ptr_eq(a.1, b.1) || a.1 == b.1))
             && self.shapes.len() == o.shapes.len()
-            && self.shapes.iter().zip(&o.shapes).all(|(a, b)| {
-                a.0 == b.0
-                    && (Arc::ptr_eq(a.1, b.1)
-                        || (Arc::ptr_eq(&a.1.mesh, &b.1.mesh) && a.1.source == b.1.source && a.1.label == b.1.label))
-            })
+            && self.shapes.iter().zip(&o.shapes).all(|(a, b)| a.0 == b.0 && (Arc::ptr_eq(a.1, b.1) || a.1.same_as(b.1)))
     }
 
     // Lookup.
@@ -461,14 +487,16 @@ impl Document {
         /// For a face with its vertices and edges, as a record and on its way to the file.
         const FACE: u64 = 400;
         let mut seen = HashSet::new();
-        self.shapes().filter(|s| seen.insert(Arc::as_ptr(&s.mesh))).map(|s| s.mesh.faces().len() as u64 * FACE).sum()
+        let meshes = self.shapes().flat_map(Shape::meshes).filter(|m| seen.insert(Arc::as_ptr(m)));
+        meshes.map(|m| m.faces().len() as u64 * FACE).sum()
     }
 
     /// Memory for the meshes that `before` did not have. What is shared counts once.
     pub(crate) fn mesh_bytes_beyond(&self, before: &Document) -> u64 {
-        let mut seen: HashSet<*const PolyMesh> = before.shapes().map(|s| Arc::as_ptr(&s.mesh)).collect();
-        let new = self.shapes().filter(|s| seen.insert(Arc::as_ptr(&s.mesh)));
-        new.map(|s| before.shape(s.id).map_or_else(|| s.mesh.bytes(), |old| s.mesh.bytes_beyond(&old.mesh))).sum()
+        let mut seen: HashSet<*const PolyMesh> = before.shapes().flat_map(Shape::meshes).map(Arc::as_ptr).collect();
+        let all = self.shapes().flat_map(|s| s.meshes().map(move |m| (s.id, m)));
+        let new = all.filter(|(_, m)| seen.insert(Arc::as_ptr(m)));
+        new.map(|(id, m)| before.shape(id).map_or_else(|| m.bytes(), |old| m.bytes_beyond(&old.mesh))).sum()
     }
 
     /// Refuses what is not finite or beyond [`MAX_SIZE`]. Only what differs from `before` is looked at.
@@ -645,18 +673,58 @@ impl Document {
         Ok(new)
     }
 
-    /// Replaces the mesh of a shape. `source` says whether creation inputs still describe it.
+    /// For changes to the content of a shape; the record it was loaded from no longer has it.
+    pub(crate) fn shape_mut(&mut self, id: ShapeId) -> Option<&mut Shape> {
+        let s = self.shapes.get_mut(&id).map(Arc::make_mut)?;
+        s.stored = None;
+        Some(s)
+    }
+
+    pub(crate) fn shape_arc(&self, id: ShapeId) -> Option<&Arc<Shape>> {
+        self.shapes.get(&id)
+    }
+
+    pub(crate) fn put_shape(&mut self, shape: Arc<Shape>) {
+        self.shapes.insert(shape.id, shape);
+    }
+
+    /// Replaces the mesh of a shape. `source` says whether creation inputs still describe it. A live boolean ends:
+    /// this is the only way to change the geometry of its result.
     pub fn set_mesh(
         &mut self,
         shape: ShapeId,
         mesh: impl Into<Arc<PolyMesh>>,
         source: Option<PrimitiveSource>,
     ) -> Result<(), SceneError> {
-        let s = self.shapes.get_mut(&shape).map(Arc::make_mut).ok_or(SceneError::MissingShape(shape))?;
+        let s = self.shape_mut(shape).ok_or(SceneError::MissingShape(shape))?;
         s.mesh = mesh.into();
         s.source = source;
-        s.stored = None;
+        s.live = None;
+        // A primitive that is built anew gives its ids out anew.
+        s.cut_faces = if source.is_some() { Arc::default() } else { existing(&s.cut_faces, &s.mesh) };
         Ok(())
+    }
+
+    /// The same for the mesh before the cuts of a live boolean, which goes on.
+    pub(crate) fn set_base(
+        &mut self,
+        shape: ShapeId,
+        mesh: impl Into<Arc<PolyMesh>>,
+        source: Option<PrimitiveSource>,
+    ) -> Result<(), SceneError> {
+        let Some(live) = self.shape(shape).ok_or(SceneError::MissingShape(shape))?.live.clone() else {
+            return self.set_mesh(shape, mesh, source);
+        };
+        self.set_live(shape, Some(Live { base: mesh.into(), base_source: source, ..(*live).clone() }));
+        Ok(())
+    }
+
+    /// Those that do not exist are left out.
+    pub fn set_cut_faces(&mut self, shape: ShapeId, faces: impl IntoIterator<Item = FaceId>) {
+        let faces = Arc::new(faces.into_iter().collect());
+        if let Some(s) = self.shape_mut(shape) {
+            s.cut_faces = existing(&faces, &s.mesh);
+        }
     }
 
     /// Makes a node an occurrence of another shape. The pin goes, since it named the old one.

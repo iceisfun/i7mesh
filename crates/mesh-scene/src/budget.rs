@@ -1,7 +1,7 @@
 //! What an edit will need in memory, found before it starts. A program that gets no memory ends at once and
 //! takes the work with it, so an edit that would not fit is refused with the numbers instead.
 
-use crate::{CommandError, DocState, Params};
+use crate::{CommandError, DocState, Document, Inputs, Params};
 use mesh_core::memory::{Memory, text};
 use mesh_core::{ComponentId, NodeId};
 use mesh_ops::{FACE_BYTES as FACE, subdivided_faces};
@@ -22,19 +22,30 @@ struct Need {
 
 /// Refuses the command when it would need more than there is. An estimate that is unknown lets it run.
 pub(crate) fn check(id: &str, p: &Params, s: &DocState, memory: fn() -> Option<Memory>) -> Result<(), CommandError> {
-    let need = need(id, p, s);
+    let advice = match id {
+        "mesh.smooth" => "Use fewer levels, or smooth fewer objects at a time",
+        _ => ADVICE,
+    };
+    check_need(&need(id, p, s), &s.doc, advice, memory)
+}
+
+/// The same for a boolean, right before it starts. The kernel works on triangles, with the last result and the next
+/// at the same time.
+pub(crate) fn check_solve(i: &Inputs, doc: &Document, memory: fn() -> Option<Memory>) -> Result<(), CommandError> {
+    check_need(&Need { bytes: i.faces() as u64 * 3 * FACE, faces: None }, doc, ADVICE, memory)
+}
+
+const ADVICE: &str = "Work on less at a time, or close other programs";
+
+fn check_need(need: &Need, doc: &Document, advice: &str, memory: fn() -> Option<Memory>) -> Result<(), CommandError> {
     if need.bytes < SMALL {
         return Ok(());
     }
     // Whatever happens, the scene can still be saved.
-    let left = memory().map(|m| m.to_spend().saturating_sub(s.doc.bytes_to_save()));
+    let left = memory().map(|m| m.to_spend().saturating_sub(doc.bytes_to_save()));
     let Some(left) = left.filter(|left| need.bytes > *left) else { return Ok(()) };
     let what = need.faces.map_or(String::new(), |n| format!("would make about {} faces and ", count(n)));
     let what = if what.is_empty() { "would need".to_owned() } else { format!("{what}need") };
-    let advice = match id {
-        "mesh.smooth" => "Use fewer levels, or smooth fewer objects at a time",
-        _ => "Work on less at a time, or close other programs",
-    };
     Err(CommandError::TooMuch(format!(
         "This {what} about {} of memory, but only {} can be used now. Nothing was changed. {advice}",
         text(need.bytes),
@@ -103,11 +114,6 @@ fn need(id: &str, p: &Params, s: &DocState) -> Need {
             // One mesh of all of them, also of those that share theirs.
             let all = s.selection.objects().iter().filter_map(|n| s.doc.mesh_of(*n));
             Need { bytes: all.map(|m| m.faces().len() as u64 * FACE).sum(), faces: None }
-        }
-        _ if id.starts_with("mesh.boolean") => {
-            let all = s.selection.objects().iter().filter_map(|n| s.doc.mesh_of(*n));
-            // The kernel works on triangles, with the last result and the next at the same time.
-            Need { bytes: all.map(|m| m.faces().len() as u64 * 3 * FACE).sum(), faces: None }
         }
         _ => {
             let parts = ["divisions", "segments", "count"].iter().filter_map(|n| int(n)).max().unwrap_or(1);

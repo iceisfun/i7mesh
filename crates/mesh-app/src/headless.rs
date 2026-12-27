@@ -1,4 +1,4 @@
-use crate::driver::{Driver, InputFrame, Step, status};
+use crate::driver::{Driver, InputFrame, PATIENCE, Reply, Step};
 use crate::gpu::adapter_name;
 use crate::{Adapter, ClientId, GpuError, Incoming, headless_state, image_out};
 use egui::{Context, FullOutput, Pos2, RawInput, Rect, Vec2, ViewportId};
@@ -9,7 +9,7 @@ use mesh_control::{ControlError, Method, ResizeParams, Response};
 use mesh_ui::{AppRequest, Shell};
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Frames after which the interface counts as at rest even if it keeps asking for more.
 const SETTLE_LIMIT: usize = 12;
@@ -112,20 +112,35 @@ impl Headless {
         }
     }
 
+    /// Waits until the reply is known, and with `all` until nothing is being computed.
+    fn finish_work(&mut self, reply: &Reply, all: bool) {
+        let end = Instant::now() + PATIENCE;
+        // The interface may want something else when it has seen the result.
+        while (reply.is_open(&self.shell) || all && self.shell.is_working()) && Instant::now() < end {
+            self.shell.finish_work(end.saturating_duration_since(Instant::now()));
+            self.settle();
+        }
+    }
+
     /// Answers one request of a client in the same process.
     pub fn call(&mut self, method: Method) -> Result<Value, ControlError> {
         self.call_from(0, method)
     }
 
     fn call_from(&mut self, client: ClientId, method: Method) -> Result<Value, ControlError> {
+        // Without a request there are no frames in which something that nobody waited for could end.
+        if self.shell.poll_work(&self.ctx) {
+            self.settle();
+        }
         match self.driver.start(&mut self.shell, &self.ctx, client, method) {
             Step::Answer(a) => a,
-            Step::Frames { frames, answer } => {
+            Step::Frames { frames, reply, wait } => {
                 for f in frames {
                     self.frame(f);
                 }
                 self.settle();
-                answer.unwrap_or_else(|| status(&self.shell, &self.ctx))
+                self.finish_work(&reply, wait);
+                reply.give(&mut self.shell, &self.ctx)
             }
             Step::Resize(ResizeParams { width, height, pixels_per_point }) => {
                 let scale = pixels_per_point.unwrap_or(self.scale);

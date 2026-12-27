@@ -100,6 +100,8 @@ struct Shown {
     pixel: f64,
     /// Of the surface, see [`GpuMesh::level`].
     level: usize,
+    /// Cuts something in a live boolean: see-through, so that the cut can be seen.
+    cutter: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +264,7 @@ impl ViewportRenderer {
         // Selecting a group lights up everything in it.
         let lit: HashSet<NodeId> = sel.objects().iter().flat_map(|n| input.document.subtree(*n)).collect();
 
+        let cutters = input.document.cutters();
         let mut shown = Vec::new();
         for (_, node) in input.document.walk().into_iter().filter(|(_, n)| input.document.is_shown(n.id)) {
             let Some(mesh) = input.document.mesh_of(node.id) else { continue };
@@ -284,7 +287,16 @@ impl ViewportRenderer {
                 let m = world.matrix3;
                 let scale = [m.x_axis, m.y_axis, m.z_axis].map(DVec3::length).into_iter().fold(f64::MIN_POSITIVE, f64::max);
                 let pixel = near / input.view.pixels_per_point / scale;
-                shown.push(Shown { depth, node: node.id, cage, surface, world, pixel, level: 0 });
+                shown.push(Shown {
+                    depth,
+                    node: node.id,
+                    cage,
+                    surface,
+                    world,
+                    pixel,
+                    level: 0,
+                    cutter: cutters.contains(&node.id),
+                });
             }
         }
         if solid {
@@ -302,8 +314,11 @@ impl ViewportRenderer {
         }
         // Copies in one place are common: a duplicate starts there. One of them hides the others.
         let mut drawn = HashSet::new();
-        for Shown { surface: key, world, level, .. } in &shown {
+        for Shown { surface: key, world, level, cutter, .. } in &shown {
             stats.objects += 1;
+            if *cutter && !xray {
+                continue;
+            }
             if !solid || (!xray && !drawn.insert((*key, bits(world), [0; 3]))) {
                 continue;
             }
@@ -316,9 +331,10 @@ impl ViewportRenderer {
             let triangles = self.meshes[key].triangles(*level);
             if triangles > 0 {
                 stats.triangles += triangles;
-                let u = b.node_uniform(world, [0.0; 4], Bias::None, true);
+                let tint = if *cutter { cutter_tint(p) } else { [0.0; 4] };
+                let u = b.node_uniform(world, tint, Bias::None, true);
                 if xray {
-                    b.uniforms[u as usize].extra[0] = XRAY_OPACITY;
+                    b.uniforms[u as usize].extra[0] = if *cutter { CUTTER_OPACITY } else { XRAY_OPACITY };
                 }
                 b.push(if xray { Pipe::Glaze } else { Pipe::Opaque }, Source::Triangles(*key, *level), u);
             }
@@ -326,10 +342,29 @@ impl ViewportRenderer {
         if !backdrop {
             b.grid(device);
         }
+        // Cutters after everything they may be in front of, the far ones first.
+        let mut glass: Vec<&Shown> = shown.iter().filter(|s| s.cutter && solid && !xray).collect();
+        glass.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        for Shown { surface: key, world, level, .. } in glass {
+            if !self.mesh(*key).has_surface(device) {
+                stats.boxed += 1;
+                let u = b.node_uniform(world, [0.0; 4], Bias::None, false);
+                b.push_lines(device, Pipe::Line, &marks::box_lines(&self.meshes[key].bounds, rgba8(p.active)), u);
+                continue;
+            }
+            let triangles = self.meshes[key].triangles(*level);
+            if triangles > 0 {
+                stats.triangles += triangles;
+                // The wall of a hole lies exactly in the surface of its cutter.
+                let u = b.node_uniform(world, cutter_tint(p), Bias::Face, true);
+                b.uniforms[u as usize].extra[0] = CUTTER_OPACITY;
+                b.push(Pipe::Glaze, Source::Triangles(*key, *level), u);
+            }
+        }
         // Lines after all surfaces, so that x-ray surfaces do not wash them out, and after the grid,
         // so that it does not cut them into dashes.
         let mut wires = Vec::new();
-        for Shown { node, cage, surface, world, .. } in &shown {
+        for Shown { node, cage, surface, world, cutter, .. } in &shown {
             let edited = component_mode && sel.objects().contains(node);
             let selected = lit.contains(node);
             let hovered = input.hover.is_some_and(|h| h.node == *node && h.component.is_none());
@@ -343,6 +378,9 @@ impl ViewportRenderer {
                 let cage_shown = input.display.smooth_preview == SmoothPreview::CageAndSmooth;
                 (!solid || xray || input.display.wire_overlay || cage_shown).then_some(p.wire)
             };
+            // Without lines the outline of something see-through is hard to make out.
+            let faint = *cutter && wire.is_none();
+            let wire = if faint { Some(p.hover) } else { wire };
             // Components always belong to the cage, so an edited object shows it over any preview.
             let key = if edited || input.display.smooth_preview != SmoothPreview::Smooth { cage } else { surface };
             let mut new = |c: &[f32; 4]| drawn.insert((*key, bits(world), [c[0], c[1], c[2]].map(|v| v.to_bits() | 1)));
@@ -353,6 +391,9 @@ impl ViewportRenderer {
                 let extra = &mut b.uniforms[u as usize].extra;
                 // Below half a point they are no lines any more but a tint, and the shape has to show through.
                 extra[0] = ((gap - 1.5) / 6.0).clamp(0.3, 1.0).min(gap.max(0.4) * 0.4) as f32;
+                if faint {
+                    extra[0] *= 0.35;
+                }
                 if !component_mode && (hovered || selected) {
                     extra[1] = 0.8 * extra[0];
                 }
@@ -642,6 +683,14 @@ pub(crate) fn rgba8(c: [f32; 4]) -> [u8; 4] {
 
 /// Opacity of a surface in x-ray display.
 const XRAY_OPACITY: f32 = 0.38;
+
+/// Opacity of the cutters of live booleans, also in x-ray display. The front and the back of one add up.
+const CUTTER_OPACITY: f32 = 0.2;
+
+/// A hint of the colour of what the pointer is on, to tell them from the result.
+fn cutter_tint(p: &Palette) -> [f32; 4] {
+    [p.hover[0], p.hover[1], p.hover[2], 0.5]
+}
 
 /// How selected or hovered components are drawn.
 struct Marking {

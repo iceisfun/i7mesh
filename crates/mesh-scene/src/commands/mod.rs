@@ -6,6 +6,7 @@ mod duplicate;
 mod edit;
 mod edit_mesh;
 mod hierarchy;
+pub(crate) mod live;
 mod measure;
 mod mesh;
 mod modify;
@@ -18,7 +19,8 @@ mod transform;
 
 use crate::document::one_line;
 use crate::{
-    CommandError, CommandOutcome, CommandSpec, DocState, Document, Engine, Params, Scope, SelectMode, SelectOp, SelectionItem,
+    CommandError, CommandOutcome, CommandSpec, DocState, Document, Engine, Inputs, Params, Problem, Scope, SelectMode, SelectOp,
+    SelectionItem, Solved,
 };
 use mesh_core::{ComponentId, ComponentKind, EdgeId, FaceId, NodeId, ShapeId, VertexId};
 use mesh_ops::OpResult;
@@ -27,6 +29,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type StateFn = fn(&mut DocState, &Params) -> Result<CommandOutcome, CommandError>;
+pub(crate) type PlanFn = fn(&DocState, &Params) -> Result<Inputs, CommandError>;
+pub(crate) type ApplyFn = fn(&mut DocState, &Params, &Result<Solved, Problem>) -> Result<CommandOutcome, CommandError>;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action {
@@ -34,8 +38,19 @@ pub(crate) enum Action {
     Edit(StateFn),
     /// Changes only the selection; recorded in the selection history, not in undo.
     Select(StateFn),
+    /// Like `Edit`, for what takes long: `plan` says what has to be computed, which happens on another thread, and
+    /// `apply` puts the result into the state. Meanwhile the document may change; `apply` runs only if `plan`
+    /// still says the same.
+    Solve { plan: PlanFn, apply: ApplyFn },
     /// Works on the engine itself (undo, repeat).
     Engine(fn(&mut Engine, &Params) -> Result<CommandOutcome, CommandError>),
+}
+
+impl Action {
+    /// Whether it changes the document: undoable, previewable.
+    pub fn is_edit(&self) -> bool {
+        matches!(self, Action::Edit(_) | Action::Solve { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +85,7 @@ pub(crate) fn all() -> impl Iterator<Item = &'static DocCommand> {
         place::COMMANDS,
         mesh::COMMANDS,
         solid::COMMANDS,
+        live::COMMANDS,
         edit_mesh::COMMANDS,
         measure::COMMANDS,
     ]
@@ -236,7 +252,12 @@ fn apply(
             let now = if users.contains(&n) { follow(c) } else { vec![c] };
             now.into_iter().map(|c| SelectionItem::component(n, c)).collect()
         });
+        let cut = s.doc.shape(shape).map(|x| x.cut_faces.clone()).unwrap_or_default();
         s.doc.set_mesh(shape, to.clone(), None)?;
+        if !cut.is_empty() {
+            let now = cut.iter().flat_map(|f| r.map.resolve((*f).into(), to)).collect::<Vec<_>>();
+            s.doc.set_cut_faces(shape, faces_of(&now));
+        }
     }
     if !edited {
         // Not even a pinned part separates for an edit that does nothing.

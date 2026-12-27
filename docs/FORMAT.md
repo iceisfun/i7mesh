@@ -88,7 +88,39 @@ IDs are JSON integers and may be above 2^53.
 
 - `refs.attributes`, *optional*: a `polygon-attributes.v1` record for `refs.surface`.
 - `primitive`, *optional*: the creation inputs while they still describe the mesh, for instance `{"kind":"box","axis":"y","width":0.04,...}` in meters. The polygon is the geometry; the inputs only allow editing them again.
+- `cut_faces`, *optional*: the faces that the last boolean made inside the cut, as rows of ids `[[first, last], ...]` in rising order. Only a help for selecting them.
+- `boolean`, *optional*: the polygon is the result of a live boolean, below.
 - Other fields, such as `bore_mm`, belong to whoever wrote them. They are kept as they are when the part is edited.
+
+#### Live booleans
+
+`refs.surface` and `refs.attributes` have the last result, like those of any other part. What it is made of is beside it: `refs.boolean_base` and, if there is one, `refs.boolean_base_attributes` are the mesh before the cuts, and `boolean` is
+
+```
+{"version": 1, "target": node id,
+ "result": digest, "result_attributes": digest or null,
+ "primitive": creation inputs of the mesh before the cuts, or null,
+ "steps": [{"node": node id of the cutter, "kind": "union" | "difference" | "intersection",
+            "surface": digest, "attributes": digest or null, "matrix": 16 numbers}, ...]}
+```
+
+`steps` are applied in their order. `result` and `result_attributes` repeat the records of the polygon. `surface`, `attributes` and `matrix` of a step are the mesh of the cutter and its placement in the space of the target **when the result was made**; they are missing when that is not known. Such a part has no `primitive` of its own. Digests in `boolean` are not references: the records do not have to be in the file.
+
+A reader that knows nothing of this keeps the fields and may change anything else. So i7mesh compares when it opens a file, once all nodes are known, and the first row that fits counts:
+
+| Found | Then |
+|---|---|
+| `version` above 1, or something malformed | an ordinary mesh, with a warning; the fields stay in the file |
+| the node `target` is gone or uses another part | an ordinary mesh |
+| `refs` have other digests than `result` and `result_attributes` | an ordinary mesh, with a warning: somebody has edited it |
+| a cutter is gone or has no mesh | an ordinary mesh with the cuts, with a warning |
+| the cuts form a ring | everything in the ring is an ordinary mesh, with a warning; what is only cut by something in it stays live |
+| a cutter has another mesh or, seen from the target, another place | live; computed again after opening, with a warning |
+| everything agrees | live, and nothing is computed |
+
+A file can be saved at any time, also while a result is being computed or when it has failed. It then has the last result, and the comparison finds that it is out of date. Saving warns about that, because an older version shows this result as if it were the present one.
+
+Nothing of this is in `requires`, because the polygon is right without it. **Version 0.1.6 and older open such a file, but show the cutters as ordinary meshes and export them too.** Hide the cutters or bake the boolean before giving a file to somebody with an older version.
 
 ### polygon-attributes.v1
 

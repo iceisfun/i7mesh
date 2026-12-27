@@ -14,12 +14,14 @@
 //!   `hotbox.layout.<layout>`, `hotbox.recent.<n>`
 //! - `tool.<name>`, `tool.layout.<layout>`, `tool.context.<action>`
 //! - `shelf`, `shelf.tab.<n>`, `shelf.<n>.<m>`, `shelf.context.<action>`
-//! - `outliner.<path>` and `.visible`, `.expand`, `.name` (while renaming); `panel.outliner.filter`
-//! - `channel.<tx..pz>`, `channel.input.<param>`, both with `.scrub` for the label; `channel.name`
+//! - `outliner.<path>` and `.visible`, `.expand`, `.name` (while renaming); `.boolean` for a target of a live boolean
+//!   and `.cuts` for a cutter; `panel.outliner.filter`
+//! - `channel.<tx..pz>`, `channel.input.<param>`, both with `.scrub` for the label; `channel.name`;
+//!   `channel.boolean.state`, `.reason`, `.cutter.<n>`, `.target.<n>` (both with `.kind`), `.cutters`, `.bake`, `.update`
 //! - `pane.<id>`, `pane.<id>.menu...`, `pane.<id>.item...`, `pane.<id>.gizmo.<handle>`;
 //!   `pane.<id>.target` while a command is pointed at that changes the mesh selected first; `divider.<n>`
 //! - `options.<command>` and `.field.<param>` (with `.scrub`), `.create`, `.apply`, `.close`, `.reset`,
-//!   `.save`, `.error`, `.target`
+//!   `.save`, `.error`, `.working`, `.target`, `.swap`
 //! - `dialog.<name>` and `.<control>`
 //! - `dialog.preferences` with `.category.<page>`, `.field.<param>` (`grid.`, `obj.`, `stl.` and `scene.`
 //!   before the parameters of other commands), `.default.<param>`, `.run.<command>`
@@ -27,7 +29,8 @@
 //!   `.reset.<command>`, with `:<value>` for fixed parameters; `.keys.<keys>` and `.remove.<keys>`;
 //!   while a key is asked for `.capture`, `.on.<press|tap|hold>`, `.replace` and `.keep`
 //! - `status.message`, `status.help`, `status.tool`, `status.selection`, `status.document`,
-//!   `status.mode.<mode>`, `status.snap.<kind>`; `status.update` while there is an update
+//!   `status.mode.<mode>`, `status.snap.<kind>`; `status.update` while there is an update;
+//!   `status.work` and `status.work.cancel` while something is being computed
 
 use egui::{Context, Id, LayerId, Pos2, Rect, Response};
 use mesh_control::{ControlError, RectDto, WidgetDto};

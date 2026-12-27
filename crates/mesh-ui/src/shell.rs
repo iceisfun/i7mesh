@@ -18,6 +18,7 @@ use crate::widgets::FieldEdit;
 use crate::{Keymap, Layout, PaneId, Shelves, Tool, Workspace, prefs, widgets};
 use egui::{CentralPanel, Panel, Ui};
 use egui_wgpu::RenderState;
+use mesh_ops::Diagnostic;
 use mesh_scene::{Availability, CommandCall, CommandError, CommandOutcome, Engine, Registry, Scope, SelectionItem, Targets};
 use mesh_store::Profile;
 use mesh_view::{DisplaySettings, GridSettings};
@@ -153,6 +154,9 @@ pub struct Shell {
     pub(crate) recovery: Recovery,
     /// `None` never uses the network.
     pub(crate) updater: Option<mesh_update::Updater>,
+    pub(crate) results: crate::work::Results,
+    /// What was found out about live booleans after the last command had ended.
+    pub(crate) late: Vec<Diagnostic>,
     /// The commands used last, newest first.
     pub(crate) used: VecDeque<CommandCall>,
     /// Commands dispatched so far.
@@ -224,6 +228,8 @@ impl Default for Shell {
             order: crate::order::Order::default(),
             recovery: Recovery::default(),
             updater: None,
+            results: VecDeque::new(),
+            late: Vec::new(),
             used: VecDeque::new(),
             ran: 0,
             field_edit: None,
@@ -279,11 +285,13 @@ impl Shell {
     // Commands.
 
     /// Runs any command and reports the result in the status line. Everything the user or a script
-    /// does to the document goes through here or through an `Engine` session.
+    /// does to the document goes through here or through an `Engine` session. What takes long is computed while the
+    /// interface goes on; the outcome is `pending` then, and [`Shell::poll_work`] reports the end.
     ///
     /// A value that is still being typed is applied first, to what it was typed for: the command may
     /// change the selection, or be the click that ends the typing.
     pub fn dispatch(&mut self, call: &CommandCall) -> Result<CommandOutcome, CommandError> {
+        self.late.clear();
         let typed = self.finish_typing();
         let r = self.execute(call);
         self.report(&r.clone().map_err(|e| self.in_words(&call.command, e)));
@@ -301,7 +309,7 @@ impl Shell {
     fn execute(&mut self, call: &CommandCall) -> Result<CommandOutcome, CommandError> {
         let spec = *self.registry.get(&call.command).ok_or_else(|| CommandError::Unknown(call.command.clone()))?;
         if spec.scope == Scope::Document {
-            return self.engine.run(call);
+            return self.engine.start(call);
         }
         if let Some(why) = (spec.support)().reason().or(self.value_support(&call.command, &call.params).reason()) {
             return Err(CommandError::Unavailable(why.to_owned()));
@@ -583,6 +591,7 @@ impl Shell {
         self.begin_order();
         self.menu_was_open = egui::Popup::is_any_open(&ctx) || self.context.is_some();
         self.poll_updates(&ctx);
+        self.poll_work(&ctx);
         crate::input::handle(self, &ctx);
 
         crate::menu_bar::show(self, ui);

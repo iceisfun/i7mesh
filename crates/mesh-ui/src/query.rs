@@ -1,5 +1,6 @@
 //! State for the control protocol. Read only.
 
+use crate::relations::{Relations, Target, kind_id};
 use crate::{Shell, StatusLevel, widgets};
 use egui::{Context, Pos2};
 use mesh_control::*;
@@ -69,20 +70,22 @@ impl Shell {
                 command: s.call().command.clone(),
                 params: Value::Object(s.call().params.clone()),
                 error: s.error().map(ToString::to_string),
+                working: s.is_working(),
             },
-            None => SessionDto { active: false, command: String::new(), params: Value::Null, error: None },
+            None => SessionDto { active: false, command: String::new(), params: Value::Null, error: None, working: false },
         }
     }
 
     /// Includes a running preview.
     pub fn scene_dto(&self) -> SceneDto {
         let doc = self.engine().document();
+        let live = Relations::of(doc);
         SceneDto {
             document_id: doc.id.to_string(),
             display_unit: doc.display_unit.symbol().into(),
             file: self.file().map(|f| f.display().to_string()),
             dirty: self.engine().is_dirty(),
-            nodes: doc.walk().into_iter().map(|(_, n)| node_dto(doc, n)).collect(),
+            nodes: doc.walk().into_iter().map(|(_, n)| node_dto(doc, n, &live)).collect(),
         }
     }
 
@@ -189,6 +192,7 @@ impl Shell {
                 help: self.help.clone(),
             },
             text_focus: ctx.text_edit_focused(),
+            work: self.engine().work().map(|w| WorkDto { label: w.label, step: w.step, of: w.of, seconds: w.seconds }),
         }
     }
 
@@ -250,7 +254,15 @@ impl Shell {
     }
 }
 
-fn node_dto(doc: &Document, n: &Node) -> NodeDto {
+fn boolean_dto(t: &Target) -> BooleanDto {
+    BooleanDto {
+        state: t.state_id().into(),
+        reason: t.reason().map(str::to_owned),
+        cutters: t.cutters.iter().map(|c| CutterDto { node: c.node.to_string(), kind: kind_id(c.kind).into() }).collect(),
+    }
+}
+
+fn node_dto(doc: &Document, n: &Node, live: &Relations) -> NodeDto {
     let t = &n.transform;
     let bounds = doc.world_bounds(n.id);
     NodeDto {
@@ -281,8 +293,10 @@ fn node_dto(doc: &Document, n: &Node) -> NodeDto {
             vertices: s.mesh.vertices().len(),
             edges: s.mesh.edges().len(),
             faces: s.mesh.faces().len(),
-            source: s.source.map_or(Value::Null, |s| json!(s)),
+            source: s.inputs().map_or(Value::Null, |s| json!(s)),
         }),
+        boolean: live.targets.get(&n.id).map(boolean_dto),
+        cuts: live.cuts.get(&n.id).into_iter().flatten().map(|c| c.node.to_string()).collect(),
         bounds: (!bounds.is_empty()).then(|| [bounds.min.to_array(), bounds.max.to_array()]),
     }
 }

@@ -1,4 +1,4 @@
-use crate::{ParamSpec, SceneError, SelectMode, Selection, SelectionItem};
+use crate::{JobId, ParamSpec, SceneError, SelectMode, Selection, SelectionItem};
 use mesh_core::{ComponentId, ComponentKind, NodeId, Support};
 use mesh_ops::{Diagnostic, OpError};
 use mesh_topology::TopoError;
@@ -224,9 +224,18 @@ pub struct CommandOutcome {
     pub created: Vec<NodeId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Diagnostic>,
+    /// The result is still being computed. Nothing has changed yet; what becomes of it is told by
+    /// [`crate::Engine::poll`].
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "as_true")]
+    pub pending: Option<JobId>,
     /// Results of commands that answer something.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub data: Value,
+}
+
+/// The number of the job is of no use to a client.
+fn as_true<S: serde::Serializer>(_: &Option<JobId>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_bool(true)
 }
 
 impl CommandOutcome {
@@ -262,6 +271,9 @@ pub enum CommandError {
     /// More than this computer can hold.
     #[error("{0}")]
     TooMuch(String),
+    /// Somebody stopped it, or what it worked on has changed. The text says which.
+    #[error("{0}")]
+    Cancelled(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -283,6 +295,7 @@ impl CommandError {
             CommandError::Busy(_) => "busy",
             CommandError::Scene(_) => "scene",
             CommandError::Op(OpError::NotImplemented(_) | OpError::Topology(TopoError::NotImplemented(_))) => "unavailable",
+            CommandError::Op(OpError::Cancelled) | CommandError::Cancelled(_) => "cancelled",
             CommandError::Op(_) => "operation",
             CommandError::Io(_) => "io",
             CommandError::TooMuch(_) => "too_much",

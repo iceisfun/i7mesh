@@ -137,7 +137,7 @@ impl NodeRecord {
     }
 }
 
-fn matrix_values(m: &DAffine3) -> [f64; 16] {
+pub(crate) fn matrix_values(m: &DAffine3) -> [f64; 16] {
     let (x, y, z, t) = (m.matrix3.x_axis, m.matrix3.y_axis, m.matrix3.z_axis, m.translation);
     [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, t.x, t.y, t.z, 1.0]
 }
@@ -153,20 +153,25 @@ fn channels(t: &Transform) -> Value {
     })
 }
 
-/// The matrix is what counts: it is the field every reader understands. Channels are used when they
-/// give that matrix, and otherwise recomputed (second result true).
-fn decode_transform(m: &Map<String, Value>) -> Result<(Transform, bool), String> {
-    let list = m.field("matrix")?.as_array().ok_or("'matrix' is not a list")?;
+/// 16 numbers in columns, with a last row of 0 0 0 1.
+pub(crate) fn decode_matrix(v: &Value) -> Result<DAffine3, String> {
+    let list = v.as_array().ok_or("'matrix' is not a list")?;
     let list: Vec<f64> = list.iter().filter_map(Value::as_f64).filter(|x| x.is_finite()).collect();
     let v: [f64; 16] = list.try_into().map_err(|_| "'matrix' does not have 16 finite numbers")?;
     if [v[3], v[7], v[11], v[15]] != [0.0, 0.0, 0.0, 1.0] {
         return Err("'matrix' is not an affine placement".into());
     }
     let c = |i: usize| DVec3::new(v[i], v[i + 1], v[i + 2]);
-    let matrix = DAffine3::from_cols(c(0), c(4), c(8), c(12));
+    Ok(DAffine3::from_cols(c(0), c(4), c(8), c(12)))
+}
+
+/// The matrix is what counts: it is the field every reader understands. Channels are used when they
+/// give that matrix, and otherwise recomputed (second result true).
+fn decode_transform(m: &Map<String, Value>) -> Result<(Transform, bool), String> {
+    let matrix = decode_matrix(m.field("matrix")?)?;
     let given = m.get("channels");
     if let Some(t) = given.and_then(|v| Transform::deserialize(v).ok()).filter(Transform::is_finite) {
-        let size = v.iter().fold(1.0f64, |a, b| a.max(b.abs()));
+        let size = matrix_values(&matrix).iter().fold(1.0f64, |a, b| a.max(b.abs()));
         let made = t.to_affine();
         if made.is_finite() && made.abs_diff_eq(matrix, 1e-9 * size) {
             return Ok((t, false));

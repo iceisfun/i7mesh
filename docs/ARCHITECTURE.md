@@ -57,7 +57,7 @@ tree), `menu_bar.rs` (menus and palettes), `option_box.rs`, `keymap.rs`, `input.
 context lists), `scrub.rs`, `shortcuts.rs` (Hotkey Editor), `prefs.rs` (values),
 `preferences.rs` (window), `recovery.rs`, `icons.rs`, `workspace.rs` (panes and layouts), `tools.rs`,
 `outliner.rs`, `channel_box.rs`, `merge.rs` (two programs on one profile), `shelf.rs`, `toolbox.rs`, `status_bar.rs`, `dialogs.rs`, `updates.rs` (Help menu,
-state of an update), `buttons.rs`,
+state of an update), `work.rs` (what is being computed), `relations.rs` (live booleans as the interface shows them), `buttons.rs`,
 `widgets.rs` (registry), `query.rs` (protocol state), `theme.rs`.
 
 ## Public interfaces
@@ -77,14 +77,21 @@ boundary_edges grow shrink convert perimeter_edges shortest_path vertices_of`; r
 new mesh, an `IdMap` from old to new components, what to select, and notes; a note with `warning` means that
 something broke or did not happen as asked. `Primitive::build`;
 `support(Op)`. `boolean(a, b, b_to_a, kind) -> BooleanOutput` has one `IdMap` per operand; only
-`boolean/kernel.rs` knows which solid kernel is behind it.
+`boolean/kernel.rs` knows which solid kernel is behind it. `boolean_watched` takes a `Watch` as well, with which another
+thread stops it and sees how far it is.
 
-**mesh-scene** `Document`, `Node`, `Payload`, `Shape`; `Selection`, `SelectMode`, `SelectOp`;
+**mesh-scene** `Document`, `Node`, `Payload`, `Shape`; `Live`, `Cut`, `LiveState`, `LiveReport`; `Selection`, `SelectMode`, `SelectOp`;
 `CommandSpec`, `ParamSpec`, `CommandCall`, `Targets`, `CommandOutcome`, `CommandError`; and
 
 ```rust
 impl Engine {
-    fn run(&mut self, call: &CommandCall) -> Result<CommandOutcome, CommandError>;
+    fn run(&mut self, call: &CommandCall) -> Result<CommandOutcome, CommandError>;   // to the end
+    fn start(&mut self, call: &CommandCall) -> Result<CommandOutcome, CommandError>; // or `pending`, with a JobId
+    fn poll(&mut self) -> Vec<WorkEvent>;    // how pending commands ended; never waits
+    fn finish(&mut self, limit: Option<Duration>) -> Vec<WorkEvent>;
+    fn work(&self) -> Option<Work>;          // what is being computed
+    fn cancel_work(&mut self) -> Option<String>;
+    fn take_notices(&mut self) -> Vec<Diagnostic>; // about live booleans, found out later
     fn availability(&self, id: &str) -> Availability;
     fn begin_session(&mut self, kind: SessionKind, call: CommandCall) -> Result<(), CommandError>;
     fn update_session(&mut self, params: Map<String, Value>) -> Result<(), CommandError>; // totals
@@ -104,7 +111,7 @@ impl Engine {
 &ViewTarget, &FrameInput)`, `pick_at`, `pick_rect`, `OverlayPrim`, `Gizmo::{hit_test, handle_anchor, geometry,
 begin_drag}`, `Drag::update`; `support(Feature)`. No egui widgets.
 
-**mesh-ui** `Shell::{dispatch, availability, ui, take_requests, profile, apply_profile, enable_recovery, end_recovery, rescue,
+**mesh-ui** `Shell::{dispatch, availability, ui, poll_work, finish_work, take_result, take_requests, profile, apply_profile, enable_recovery, end_recovery, rescue,
 locate, *_dto}`,
 `merge_profile`, `widgets::all`.
 
@@ -129,6 +136,12 @@ arguments into a `Plan`; `server.rs` carries plans out over a `Client`.
 The option square, help line, disabled reason, protocol and MCP access follow from that. Command and
 widget ids are stable: scripts, shelves and key maps store them.
 
+A command that takes long is an `Action::Solve` with two functions: `plan` says what has to be computed (`Inputs`,
+meshes and matrices), and `apply` puts the result (`Solved`) into the state. `solve.rs` runs it on a thread.
+
+A command does not have to know about live booleans. `live::tidy` runs after every edit and compares the state before
+and after it: a target with another mesh is baked, cutters that are gone are dropped, and what may not happen is refused.
+
 ### Manipulators
 
 `viewport.rs` hovers, drags, commits and cancels whatever `Gizmo` provides: `hit_test` on hover and press,
@@ -150,13 +163,13 @@ JSON lines: one request per line, one response per line, in order. Version 1. Th
 | Method | Parameters | Result |
 |---|---|---|
 | `hello` | | protocol, version, mode, adapter |
-| `command.run` | command, params, targets | message, changed, created, notes, data |
+| `command.run` | command, params, targets, wait | message, changed, created, notes, data, pending |
 | `command.list` | prefix | every command with parameters, shortcuts, enabled, reason, implemented |
 | `session.begin` `.update` `.commit` `.cancel` | as `command.run`; params | the session; on commit the outcome |
 | `scene.get` | | nodes in outliner order, unit, file, dirty (includes a preview) |
 | `mesh.get` | node | vertices, edges, faces, area, volume, closed |
 | `selection.get` `history.get` | | |
-| `ui.state` | | panes and cameras, tool, open windows, status and help line |
+| `ui.state` | | panes and cameras, tool, open windows, status and help line, `work`: label, step, of, seconds, or null |
 | `ui.widgets` | prefix, label | id, label, kind, rect, enabled, reason, `covered_by`, value of what is on screen |
 | `ui.locate` | at | x, y in points |
 | `ui.pointer` | action, at, to, button, modifiers, steps, pause | actions `move press release click double_click drag`; `pause`: seconds before a press, by default too long for a double click |
@@ -177,10 +190,17 @@ commits it.
 Widget ids are listed at the top of `mesh-ui/src/widgets.rs`. Common ones: `menu.create`,
 `item.create.box`, `item.select.mode:face`, `option.create.box`, `options.create.box.field.width`,
 `options.create.box.apply`, `tearoff.create`, `palette.item.create.box`, `pane.persp`, `divider.0`,
-`outliner.Box1`, `channel.tx`, `dialog.unsaved.discard`, `status.message`, `status.update`, `dialog.updates.install`.
+`outliner.Box1`, `outliner.Box1.boolean`, `channel.tx`, `channel.boolean.cutter.0`, `dialog.unsaved.discard`, `status.message`, `status.update`, `dialog.updates.install`.
+
+A boolean is computed on another thread, but the answer to `command.run` comes with its result or error. With
+`"wait": false` it comes at once, with `pending`, and other requests run meanwhile; `work` in `ui.state` is null when it
+is done, and `edit.cancel_work` or Escape stops it. Input waits for what it began itself, not for something that was left to
+itself before. A live boolean that an edit makes out of date is waited for in the same way, and a failure is among the
+`notes` of the answer. In `scene.get`, `boolean` of a target has its state and cutters, and `cuts` of a cutter its targets.
+After 150 s a request gives up what it waits for.
 
 Error codes: `parse unknown_method bad_params not_found not_visible unsupported internal io`, and from
-commands `unknown_command unavailable bad_parameter needs_selection busy scene operation failed`.
+commands `unknown_command unavailable bad_parameter needs_selection busy scene operation too_much cancelled failed`.
 
 An attached or spawned `Client` can have a timeout (`with_timeout`); after one the connection is closed, since a
 late answer would be taken for the next one. The MCP server waits 180 s.
@@ -405,6 +425,37 @@ that tests start never look for updates. To try packages with the updater:
   while the pointer is on one of them or the box is open, the panes emphasize and label it in place of the object
   selected last. With Keep the others are only read: they may be locked, and their saved sets stay with them. The
   solid kernel is described [below](#the-solid-kernel).
+- **Booleans run on a thread of their own**, one at a time, and the document stays with the interface. A result is
+  used only if the command would still ask for the same: the same meshes, by identity, in the same places relative to
+  each other. There are no counters that could be forgotten, moving a group that holds everything or renaming a mesh is
+  fine, and whatever else happens drops the result with a message that names the mesh. One pending command at a time;
+  a second one is refused. It becomes one undo step when it is done, after whatever was done meanwhile, and leaves a new
+  selection alone. Undo before that takes back the pending command itself. While something is dragged the result waits,
+  since the drag ends on the state it began with. The first 12 ms are waited for, so small parts change in the same
+  frame. An option box shows the scene as it is until its preview is there; OK can be pressed before.
+- **Live booleans** (`live` on union, difference and intersection) keep the target, its mesh before the cuts and the
+  cutters. The mesh that is shown is a cache. Whether it is up to date is found by asking for the inputs again and
+  comparing them with those it was made of, so nobody has to report a change, and moving everything together computes
+  nothing. A result is put into every state that asks for just this one, the history too; it is not an undo step and does
+  not make the scene unsaved. While something is dragged, a job runs to its end although the hand has gone on, then the next one
+  starts from where it is now, and several targets take turns. So a slow result comes late, but it comes. The
+  exception is a target whose cutter is itself cut live: it waits for the exact result of that one, which comes when
+  the hand rests or lets go. A late result is only
+  shown (`Engine::state`), until the exact one is there. What is committed, saved and undone never has it, so nothing
+  depends on how fast the hand or the machine was. When a drag ends, the job is dropped if it is for another place. Beside an open
+  option box both are computed, what the preview shows and then what the scene itself needs, since other commands work on that. Results out of date are shown, but are never exported, copied or edited.
+- **Editing the result of a live boolean bakes it**, in the same undo step and with a warning. The ids of new faces are
+  given out anew with every result, so there is nothing an edit could hold on to; for the same reason saved sets
+  keep only components that the mesh before the cuts has too. There is no graph of operations. Inputs of the
+  target, such as its width, change the mesh before the cuts, and it stays live. Cutters without further use are hidden,
+  not deleted.
+- **A copy of a cutter cuts too**; a copy of the target alone is an ordinary mesh, and one together with all its cutters is
+  a live boolean of its own. Hidden cutters go on cutting. A locked target refuses whatever would cut it anew.
+- **Cutters are drawn see-through**, after everything solid and the far ones first, with faint lines, because glass alone is
+  hard to make out on a grey part. They are pushed back a little in depth, as their surface lies in the walls they
+  cut. While components are edited they are not in the way of the pointer, unless they are edited themselves or nothing else is there.
+- **A target and its cutter selected together mean only what is between them**, for Change Kind, Swap and Remove. A cutter
+  alone means everything it cuts, a target alone all its cutters.
 - **Rims** of holes, bosses and caps have a command of their own, `select.rim`, because three or five edges meet in
   their corners and a loop ends there. It follows hard edges as long as they do not fork, else the outline of the flat
   surface beside the edge: the one with the hole in it, or the one that turns least. Where both sides are alike, as on a
@@ -477,7 +528,10 @@ What is done around it:
   lies on, the target's first. The same input gives the same ids. Saved sets follow both meshes.
 - **Attributes.** Every face lies in one source face and takes its material and UVs. Hard edges stay hard; new edges
   are hard where the surface turns by more than 30 degrees.
-- **Time.** It runs in the interface thread like other edits, and gives up after 60 seconds.
+- **Time.** It runs on its own thread, shows its stages in the status line and has no limit; Escape, the button there or Edit >
+  Cancel Work stops it. The kernel looks for that between its steps, the rest every 1024 rounds. One step of
+  the kernel, such as reading a mesh in, cannot be stopped; nobody waits for it, only the next boolean does. When there is a
+  usable result already, the exact engine gets 60 seconds to improve it.
 
 ## Commands
 
@@ -498,6 +552,7 @@ What is done around it:
 | `display.grid` | shell | extent, major_every, subdivisions, show_axes, show_minor, show_labels | works |
 | `display.grid_toggle` | shell |  | works |
 | `document.set_unit` | document | unit* | works |
+| `edit.cancel_work` | document |  | works |
 | `edit.delete` | document |  | works |
 | `edit.duplicate` | document | linked | works |
 | `edit.duplicate_special` | document | copies, linked, translate, rotate, scale | works |
@@ -571,9 +626,14 @@ What is done around it:
 | `layout.two_side` | shell |  | works |
 | `layout.two_stacked` | shell |  | works |
 | `measure.selection` | document |  | works |
-| `mesh.boolean_difference` | document | keep | works |
-| `mesh.boolean_intersection` | document | keep | works |
-| `mesh.boolean_union` | document | keep | works |
+| `mesh.boolean_bake` | document | cutters | works |
+| `mesh.boolean_difference` | document | keep, live | works |
+| `mesh.boolean_intersection` | document | keep, live | works |
+| `mesh.boolean_kind` | document | kind | works |
+| `mesh.boolean_release` | document |  | works |
+| `mesh.boolean_swap` | document |  | works |
+| `mesh.boolean_union` | document | keep, live | works |
+| `mesh.boolean_update` | document |  | works |
 | `mesh.cleanup` | document | distance | works |
 | `mesh.combine` | document |  | works |
 | `mesh.fill_holes` | document |  | works |
@@ -607,9 +667,11 @@ What is done around it:
 | `project.save_to_server` | shell |  | planned |
 | `select.all` | document |  | works |
 | `select.back` | document |  | works |
+| `select.boolean_partner` | document |  | works |
 | `select.border` | document |  | works |
 | `select.clear` | document |  | works |
 | `select.convert` | document | to, contained | works |
+| `select.cut_faces` | document |  | works |
 | `select.delete_set` | document | name* | works |
 | `select.edge_loop` | document |  | works |
 | `select.edge_ring` | document |  | works |

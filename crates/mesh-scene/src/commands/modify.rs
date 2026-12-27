@@ -70,12 +70,13 @@ pub(crate) const COMMANDS: &[DocCommand] = &[
         },
     ),
     edit(
-        doc("modify.delete_history", "Delete History", "Forget the creation inputs and keep the mesh").needs(Needs::Meshes(1)),
+        doc("modify.delete_history", "Delete History", "Forget creation inputs and live booleans, and keep the mesh")
+            .needs(Needs::Meshes(1)),
         |s, _| {
             let mut changed = false;
             for n in s.selection.objects().to_vec() {
                 s.doc.require_unlocked(n)?;
-                if let Some(x) = s.doc.shape_of(n).filter(|x| x.source.is_some()) {
+                if let Some(x) = s.doc.shape_of(n).filter(|x| x.source.is_some() || x.live.is_some()) {
                     let (id, mesh) = (x.id, (*x.mesh).clone());
                     s.doc.set_mesh(id, mesh, None)?;
                     changed = true;

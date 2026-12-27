@@ -1,6 +1,7 @@
 //! The scene as a tree: select, rename, hide, reorder and parent.
 
 use crate::buttons::icon_button;
+use crate::relations::{Relations, kind_id};
 use crate::viewport::op_of;
 use crate::widgets::{Tag, field_id};
 use crate::{Shell, icons, theme};
@@ -12,6 +13,7 @@ use std::collections::HashSet;
 
 const ROW: f32 = 20.0;
 const INDENT: f32 = 14.0;
+const MARK: f32 = 18.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct Outliner {
@@ -35,6 +37,29 @@ struct Row {
     parent_of: usize,
     open: bool,
     icon: &'static str,
+    marks: Vec<Mark>,
+}
+
+/// A sign at the right end of a row, for the part of an object in a live boolean.
+struct Mark {
+    /// The last part of the widget id.
+    id: &'static str,
+    icon: String,
+    /// As the protocol names it: the state of a target, what a cutter does.
+    value: &'static str,
+    text: String,
+}
+
+fn marks(doc: &Document, live: &Relations, n: NodeId) -> Vec<Mark> {
+    let mut out = Vec::new();
+    if let (Some(t), Some(text)) = (live.targets.get(&n), live.target_text(doc, n)) {
+        out.push(Mark { id: "boolean", icon: "boolean.target".into(), value: t.state_id(), text });
+    }
+    if let (Some(cuts), Some(text)) = (live.cuts.get(&n), live.cutter_text(doc, n)) {
+        let kind = cuts.first().map_or("", |c| kind_id(c.kind));
+        out.push(Mark { id: "cuts", icon: format!("mesh.boolean_{kind}"), value: kind, text });
+    }
+    out
 }
 
 /// Where a dragged row would land.
@@ -57,6 +82,7 @@ impl Outliner {
             let hits = doc.nodes().filter(|n| n.name.to_lowercase().contains(&filter)).map(|n| n.id);
             hits.flat_map(|n| doc.ancestors(n).into_iter().chain([n])).collect()
         });
+        let live = Relations::of(doc);
         let mut rows = Vec::new();
         // Everything deeper than this is below a closed row.
         let mut closed: Option<usize> = None;
@@ -88,6 +114,7 @@ impl Outliner {
                     Payload::Mesh { .. } => "node.mesh",
                     Payload::Datum => "node.datum",
                 },
+                marks: marks(doc, &live, n.id),
             });
         }
         rows
@@ -211,6 +238,9 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
         text = format!("{text}  ({})", row.parent_of);
     }
     let at = rect.left_center() + egui::vec2(ROW + 2.0, 0.0);
+    // The marks have a column of their own at the right edge, and long names end before it.
+    let room = rect.with_max_x(rect.right() - row.marks.len() as f32 * MARK);
+    let painter = &painter.with_clip_rect(painter.clip_rect().intersect(room));
     let drawn = painter.text(at, Align2::LEFT_CENTER, text, FontId::proportional(13.0), color);
     if row.locked {
         let lock = Rect::from_min_size(drawn.right_top() + egui::vec2(5.0, 1.0), egui::Vec2::splat(12.0));
@@ -219,6 +249,8 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
     let r = r
         .tag_with(format!("outliner.{}", row.path), &row.name, "row", None, row.selected.into())
         .help("Click selects, double click renames, dragging moves it to another place or parent");
+
+    show_marks(ui, rect, row, color);
 
     if r.drag_started_by(PointerButton::Primary) || r.drag_started_by(PointerButton::Middle) {
         shell.outliner.drag = Some(row.id);
@@ -244,6 +276,7 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
         0.72.. if row.parent_of == 0 || !row.open => Drop::After(row.id),
         _ => Drop::Into(row.id),
     };
+    let painter = ui.painter();
     let line = Stroke::new(2.0, theme::of(ui.ctx()).accent);
     match drop {
         Drop::Before(_) => painter.hline(rect.x_range(), rect.top() + 1.0, line),
@@ -251,6 +284,24 @@ fn name(shell: &mut Shell, ui: &mut Ui, row: &Row) -> Option<Drop> {
         _ => painter.rect_stroke(rect, 2.0, line, egui::StrokeKind::Inside),
     };
     Some(drop)
+}
+
+fn show_marks(ui: &mut Ui, row: Rect, of: &Row, color: egui::Color32) {
+    for (i, m) in of.marks.iter().rev().enumerate() {
+        let right = row.right() - i as f32 * MARK - 3.0;
+        let at = Rect::from_center_size(egui::pos2(right - MARK / 2.0 + 1.5, row.center().y), egui::Vec2::splat(MARK - 5.0));
+        let color = match m.value {
+            "failed" => theme::of(ui.ctx()).error,
+            "working" => theme::of(ui.ctx()).accent,
+            _ => color.gamma_multiply(0.85),
+        };
+        icons::paint(ui.painter(), at, &m.icon, color);
+        // It takes no clicks: they are for the row.
+        let r = ui.interact(at.expand(2.0), ui.scope_id().with(("mark", m.id)), Sense::hover());
+        r.tag_with(format!("outliner.{}.{}", of.path, m.id), &m.text, "label", None, m.value.into())
+            .help(&m.text)
+            .on_hover_text(&m.text);
+    }
 }
 
 fn name_field(path: &str) -> String {

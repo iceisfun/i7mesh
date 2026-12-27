@@ -9,13 +9,17 @@ pub mod command;
 pub mod commands;
 mod document;
 mod engine;
+mod live;
 pub mod params;
 mod selection;
+mod solve;
 
 pub use command::{Availability, CommandCall, CommandError, CommandOutcome, CommandSpec, Needs, Registry, Scope, Targets};
 pub use document::{
     Document, MAX_SIZE, Material, Node, Payload, Pin, RawObject, SceneError, Shape, StoredShape, clean_name, one_line,
 };
-pub use engine::{DocState, Engine, HistoryEntry, LastDuplicate, Session, SessionKind};
+pub use engine::{DocState, Engine, HistoryEntry, JobId, LastDuplicate, Session, SessionKind, Work, WorkEvent};
+pub use live::{Cut, Live, LiveReport, LiveState};
 pub use params::{OptionStore, ParamDefault, ParamKind, ParamSpec, Params};
 pub use selection::{SelectMode, SelectOp, Selection, SelectionItem};
+pub use solve::{Inputs, Problem, Solved, Step};

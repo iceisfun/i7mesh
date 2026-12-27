@@ -2,6 +2,7 @@
 //! [`inside_out`] and [`triangulate`] with the same meaning. Why this one was chosen is in docs/ARCHITECTURE.md.
 
 use super::BooleanKind;
+use crate::watch::{Cancelled, Watch};
 use manifold_rust::cancel::CancelToken;
 use manifold_rust::linalg::Vec2;
 use manifold_rust::manifold::Manifold;
@@ -10,10 +11,10 @@ use manifold_rust::types::{BooleanEngine, Error, MeshGLP, OpType, PolyVert};
 use mesh_core::{DVec2, DVec3};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The interface waits for the result, so there has to be an end to it.
-const BUDGET: Duration = Duration::from_secs(60);
+/// How often a wait for the kernel looks whether it is still wanted.
+const LOOK: Duration = Duration::from_millis(10);
 
 /// Triangles, counter-clockwise from outside, each with a tag that the pieces cut from it inherit.
 #[derive(Default)]
@@ -46,19 +47,34 @@ pub(super) enum Engine {
 #[derive(Debug)]
 pub(super) enum Failure {
     NotClosed(usize),
+    Cancelled,
+    /// It took longer than it was given.
     TooSlow,
     /// The kernel broke, or gave up with this reason.
     Broken(String),
 }
 
-/// `a` op `b`. Both must be closed, with the outside out ([`inside_out`]), and their tags must not overlap. The
-/// same input always gives the same output. A crash of the kernel comes back as a failure, and so does running
-/// out of time.
-pub(super) fn solve(a: &Soup, b: &Soup, kind: BooleanKind, engine: Engine) -> Result<Solved, Failure> {
-    if engine != Engine::FastMirrored {
-        return guarded(|token| run(a, b, kind, engine, token));
+impl From<Cancelled> for Failure {
+    fn from(_: Cancelled) -> Self {
+        Failure::Cancelled
     }
-    let mut out = guarded(|token| run(&mirrored(a), &mirrored(b), kind, engine, token))?;
+}
+
+/// `a` op `b`. Both must be closed, with the outside out ([`inside_out`]), and their tags must not overlap. The
+/// same input always gives the same output. A crash of the kernel comes back as a failure, and so does taking longer
+/// than `limit`.
+pub(super) fn solve(
+    a: &Soup,
+    b: &Soup,
+    kind: BooleanKind,
+    engine: Engine,
+    limit: Option<Duration>,
+    watch: &Watch,
+) -> Result<Solved, Failure> {
+    if engine != Engine::FastMirrored {
+        return guarded(watch, limit, |token| run(a, b, kind, engine, token));
+    }
+    let mut out = guarded(watch, limit, |token| run(&mirrored(a), &mirrored(b), kind, engine, token))?;
     out.soup = mirrored(&out.soup);
     Ok(out)
 }
@@ -73,8 +89,12 @@ fn mirrored(s: &Soup) -> Soup {
     }
 }
 
-/// Runs `f` where neither a crash nor an endless loop can do harm.
-fn guarded<T: Send>(f: impl FnOnce(&CancelToken) -> Result<T, Failure> + Send) -> Result<T, Failure> {
+/// Runs `f` where a crash can do no harm, and stops it when the watch says so.
+fn guarded<T: Send>(
+    watch: &Watch,
+    limit: Option<Duration>,
+    f: impl FnOnce(&CancelToken) -> Result<T, Failure> + Send,
+) -> Result<T, Failure> {
     let token = CancelToken::new();
     std::thread::scope(|scope| {
         let (done, wait) = mpsc::channel::<()>();
@@ -85,16 +105,33 @@ fn guarded<T: Send>(f: impl FnOnce(&CancelToken) -> Result<T, Failure> + Send) -
             f(&token)
         });
         let work = work.map_err(|e| Failure::Broken(e.to_string()))?;
-        if wait.recv_timeout(BUDGET) == Err(mpsc::RecvTimeoutError::Timeout) {
-            token.cancel();
+        let began = Instant::now();
+        let mut late = false;
+        while wait.recv_timeout(LOOK) == Err(mpsc::RecvTimeoutError::Timeout) {
+            late = late || limit.is_some_and(|l| began.elapsed() > l);
+            if late || watch.is_cancelled() {
+                token.cancel();
+            }
         }
-        work.join().unwrap_or_else(|_| Err(Failure::Broken("internal error".into())))
+        match work.join().unwrap_or_else(|_| Err(Failure::Broken("internal error".into()))) {
+            Err(Failure::Cancelled) if !watch.is_cancelled() => Err(Failure::TooSlow),
+            r => r,
+        }
     })
 }
 
 fn run(a: &Soup, b: &Soup, kind: BooleanKind, engine: Engine, token: &CancelToken) -> Result<Solved, Failure> {
-    let (a, b) = (import(a, 0)?, import(b, 1)?);
-    let crossed = [a.has_self_intersections(), b.has_self_intersections()];
+    // The kernel cannot be stopped in these.
+    let go_on = || if token.is_cancelled() { Err(Failure::Cancelled) } else { Ok(()) };
+    let a = import(a, 0)?;
+    go_on()?;
+    let b = import(b, 1)?;
+    let mut crossed = [false; 2];
+    for (m, crossed) in [&a, &b].into_iter().zip(&mut crossed) {
+        go_on()?;
+        *crossed = m.has_self_intersections();
+    }
+    go_on()?;
     let op = match kind {
         BooleanKind::Union => OpType::Add,
         BooleanKind::Difference => OpType::Subtract,
@@ -133,7 +170,7 @@ fn accept(m: &Manifold, operand: usize) -> Result<(), Failure> {
     match m.status() {
         Error::NoError => Ok(()),
         Error::NotClosed | Error::NotManifold => Err(Failure::NotClosed(operand)),
-        Error::Cancelled => Err(Failure::TooSlow),
+        Error::Cancelled => Err(Failure::Cancelled),
         other => Err(Failure::Broken(other.to_str().to_lowercase())),
     }
 }
@@ -160,12 +197,12 @@ pub(super) struct InsideOut {
 }
 
 /// Finds the parts whose outside is in. A cavity is wound inward too and is right as it is.
-pub(super) fn inside_out(s: &Soup, operand: usize) -> Result<InsideOut, Failure> {
+pub(super) fn inside_out(s: &Soup, operand: usize, watch: &Watch) -> Result<InsideOut, Failure> {
     let parts = part_volumes(s);
     if parts.iter().all(|v| *v >= 0.0) {
         return Ok(InsideOut::default());
     }
-    guarded(|token| {
+    guarded(watch, None, |token| {
         let m = import(s, operand)?.repair_orientation_with_token(Some(token));
         accept(&m, operand)?;
         let out: MeshGLP<f64, u32> = m.get_mesh_glp(-1);

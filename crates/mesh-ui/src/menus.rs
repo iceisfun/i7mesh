@@ -43,7 +43,7 @@ pub(crate) struct Item {
     /// `create.box`, or `select.mode:face` with a fixed parameter. Widget ids are made from it.
     pub key: String,
     pub label: String,
-    pub help: &'static str,
+    pub help: String,
     pub reason: Option<String>,
     /// For entries that show a state.
     pub checked: Option<bool>,
@@ -83,13 +83,19 @@ impl Entry {
         if asks {
             label.push_str("...");
         }
+        // What a switched-on option does is the point of an entry for it.
+        let on = fixed.and_then(|(_, param, value)| spec.params.iter().find(|p| p.name == *param && *value == "true"));
+        let help = match on.map_or("", |p| p.help) {
+            "" => spec.help.to_owned(),
+            more => format!("{}. {more}", spec.help),
+        };
         let keys = shell.keymap().shortcuts(command, &shown);
         Some(Item {
             reason: shell.availability(command, &call.params).reason,
             checked: shell.is_checked(&call),
             shortcut: keys.first().cloned().unwrap_or_default(),
             keys,
-            help: spec.help,
+            help,
             options: fixed.is_none() && spec.has_options(),
             call,
             key,
@@ -153,6 +159,7 @@ static EDIT: Menu = Menu {
         Run("edit.undo"),
         Run("edit.redo"),
         Run("edit.repeat_last"),
+        Run("edit.cancel_work"),
         Line,
         Run("edit.delete"),
         Run("edit.duplicate"),
@@ -268,6 +275,7 @@ static SELECT: Menu = Menu {
         Run("select.loop_between"),
         Run("select.border"),
         Run("select.rim"),
+        Run("select.cut_faces"),
         Run("select.shell"),
         Run("select.perimeter"),
         Run("select.shortest_path"),
@@ -282,6 +290,7 @@ static SELECT: Menu = Menu {
             ],
         }),
         Run("select.instances"),
+        Run("select.boolean_partner"),
         Sub(&Menu {
             id: "walk",
             label: "Walk Hierarchy",
@@ -305,7 +314,32 @@ static MESH: Menu = Menu {
         Sub(&Menu {
             id: "boolean",
             label: "Boolean",
-            entries: &[Run("mesh.boolean_union"), Run("mesh.boolean_difference"), Run("mesh.boolean_intersection")],
+            entries: &[
+                Run("mesh.boolean_union"),
+                Run("mesh.boolean_difference"),
+                Run("mesh.boolean_intersection"),
+                Line,
+                with("mesh.boolean_union", "Live Union", "live", "true"),
+                with("mesh.boolean_difference", "Live Difference", "live", "true"),
+                with("mesh.boolean_intersection", "Live Intersection", "live", "true"),
+                Line,
+                Sub(&Menu {
+                    id: "boolean_kind",
+                    label: "Change Kind",
+                    entries: &[
+                        with("mesh.boolean_kind", "To Union", "kind", "union"),
+                        with("mesh.boolean_kind", "To Difference", "kind", "difference"),
+                        with("mesh.boolean_kind", "To Intersection", "kind", "intersection"),
+                    ],
+                }),
+                Run("mesh.boolean_swap"),
+                Run("mesh.boolean_release"),
+                Run("mesh.boolean_update"),
+                Run("mesh.boolean_bake"),
+                Line,
+                Run("select.cut_faces"),
+                Run("select.boolean_partner"),
+            ],
         }),
         Line,
         Run("mesh.mirror"),
@@ -454,6 +488,10 @@ pub(crate) static CONTEXT_OBJECT: Menu = Menu {
         Run("mesh.mirror"),
         Run("mesh.combine"),
         Line,
+        Run("select.cut_faces"),
+        Run("select.boolean_partner"),
+        Run("mesh.boolean_bake"),
+        Line,
         Run("edit.hide"),
         Run("edit.delete"),
     ],
@@ -491,7 +529,11 @@ pub(crate) static OUTLINER_CONTEXT: Menu = Menu {
     entries: &[
         Run("outliner.rename"),
         Run("select.hierarchy"),
+        Run("select.boolean_partner"),
         Run("view.frame_selection"),
+        Line,
+        Run("mesh.boolean_release"),
+        Run("mesh.boolean_bake"),
         Line,
         Run("edit.duplicate"),
         Run("edit.group"),

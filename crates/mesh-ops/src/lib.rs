@@ -17,10 +17,11 @@ mod faces;
 mod primitives;
 mod shape;
 mod vertices;
+mod watch;
 mod work;
 
 pub use bevel::{BevelEdges, bevel_edges};
-pub use boolean::{BooleanKind, BooleanOutput, boolean, not_solid};
+pub use boolean::{BooleanKind, BooleanOutput, boolean, boolean_watched, not_solid};
 pub use edges::{
     BridgeEdges, InsertEdgeLoop, SplitEdges, bridge_edges, collapse_edges, connect, dissolve, extrude_edges, fill_holes,
     insert_edge_loop, set_edge_hardness, slide_edges, split_edges,
@@ -32,6 +33,7 @@ pub use faces::{
 pub use primitives::{Primitive, PrimitiveKind, PrimitiveSource};
 pub use shape::{FACE_BYTES, Mirror, cleanup, combine, mirror, separate, subdivide, subdivided_faces};
 pub use vertices::{MergeTarget, bevel_vertices, delete_components, merge_to, merge_vertices, transform_vertices};
+pub use watch::Watch;
 
 use mesh_core::{ComponentId, EdgeId, FaceId, Support, VertexId};
 use mesh_topology::{PolyMesh, TopoError};
@@ -129,6 +131,9 @@ pub enum OpError {
     /// The geometry does not allow it. `at` names the offending components so the UI can show them.
     #[error("{message}")]
     Unsupported { message: String, at: Vec<ComponentId> },
+    /// By its [`Watch`].
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl OpError {
